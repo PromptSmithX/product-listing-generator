@@ -1,4 +1,4 @@
-﻿import json
+import json
 
 from tests.test_queue import engine
 

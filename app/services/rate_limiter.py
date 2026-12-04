@@ -1,4 +1,4 @@
-﻿"""Durable project-wide quotas; reservations and job claims are one transaction."""
+"""Durable project-wide quotas; reservations and job claims are one transaction."""
 import json
 from contextlib import closing
 from dataclasses import dataclass

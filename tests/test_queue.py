@@ -1,4 +1,4 @@
-﻿"""Queue tests patch content-service contracts while their implementation is parallel."""
+"""Queue tests patch content-service contracts while their implementation is parallel."""
 import hashlib
 import json
 from contextlib import closing
@@ -365,3 +365,133 @@ def test_actual_worker_thread_starts_and_joins(engine):
     assert worker._thread.is_alive()
     worker.stop()
     assert not worker._thread.is_alive()
+
+
+@pytest.mark.parametrize("error", [TypeError("SECRET"), AttributeError("SECRET"), KeyError("SECRET")])
+def test_local_client_bug_fails_after_one_reservation(engine, error):
+    job = engine.enqueue(engine.make_product())
+    client = FakeGeminiClient([error])
+    worker = engine.worker(client)
+    assert worker.run_once()
+    row = engine.row("jobs", job["id"])
+    assert row["state"] == "failed" and row["error_code"] == "bad_request"
+    assert "SECRET" not in row["error_message"] and row["attempts"] == 1
+    engine.clock.advance(1000)
+    assert not worker.run_once()
+    assert len(client.calls) == 1 and engine.scalar("SELECT COUNT(*) FROM api_attempts") == 1
+
+
+def test_loop_recovers_expired_lease_after_error_finalization_bug(engine, monkeypatch, caplog):
+    job = engine.enqueue(engine.make_product())
+    client = FakeGeminiClient([GeminiError("server")])
+    worker = engine.worker(client)
+
+    def broken_finalization(*args):
+        raise KeyError("SECRET local bug")
+
+    monkeypatch.setattr(worker, "_error", broken_finalization)
+
+    class LoopControl:
+        iterations = 0
+
+        def is_set(self):
+            return self.iterations >= 3
+
+        def wait(self, seconds):
+            self.iterations += 1
+            if self.iterations == 1:
+                # The loop caught the local bug but the reservation remains durable.
+                assert engine.row("jobs", job["id"])["state"] == "running"
+                engine.clock.advance(engine.cfg.REQUEST_TIMEOUT_SECONDS + 29)
+            elif self.iterations == 2:
+                assert engine.row("jobs", job["id"])["state"] == "running"
+                engine.clock.advance(2)
+
+    worker._stop = LoopControl()
+    worker._loop()
+    row = engine.row("jobs", job["id"])
+    assert row["state"] == "interrupted" and row["attempts"] == 1
+    assert row["lease_until"] is None and row["retry_at"] is None
+    assert row["finished_at"] and row["error_code"] == "interrupted"
+    assert engine.scalar("SELECT result_code FROM api_attempts") == "interrupted"
+    assert engine.scalar("SELECT error_code FROM api_attempts") == "interrupted"
+    assert engine.scalar("SELECT finished_at FROM api_attempts")
+    assert len(client.calls) == 1 and "SECRET" not in caplog.text
+    assert not worker.run_once()  # Explicit retry is still required.
+
+
+def test_idle_and_future_retry_polls_do_not_take_write_lock(engine, monkeypatch):
+    worker = engine.worker()
+    job = engine.enqueue(engine.make_product())
+    with tx_immediate(settings=engine.cfg) as conn:
+        conn.execute("UPDATE jobs SET state='retry_wait',retry_at='2030-01-01T00:00:00.000000+00:00' WHERE id=?", (job["id"],))
+
+    def unexpected_write(*args, **kwargs):
+        raise AssertionError("Idle poll acquired a write transaction")
+
+    monkeypatch.setattr(queue, "tx_immediate", unexpected_write)
+    assert not worker.run_once()
+    assert worker._idle_wait_seconds() == 2.0
+    # An empty queue follows the same read-only path.
+    with tx_immediate(settings=engine.cfg) as conn:
+        conn.execute("UPDATE jobs SET state='canceled' WHERE id=?", (job["id"],))
+    assert not worker.run_once()
+
+
+def test_due_retry_is_promoted_after_read_only_precheck(engine):
+    job = engine.enqueue(engine.make_product())
+    worker = engine.worker(FakeGeminiClient([GeminiError("server")]))
+    worker.run_once()
+    row = engine.row("jobs", job["id"])
+    engine.clock.advance((parse_utc(row["retry_at"]) - engine.clock.now_utc()).total_seconds())
+    assert worker.run_once()
+    assert engine.row("jobs", job["id"])["state"] == "succeeded"
+    assert engine.scalar("SELECT COUNT(*) FROM api_attempts") == 2
+
+
+def test_idle_wait_tracks_deadlines_and_loop_waits_longer(engine, monkeypatch):
+    from datetime import timedelta
+
+    worker = engine.worker()
+    assert worker._idle_wait_seconds() == 2.0
+    deadline = engine.clock.now_utc() + timedelta(seconds=0.8)
+    engine.setting("backoff_until", deadline.isoformat(timespec="microseconds"))
+    assert worker._idle_wait_seconds() == pytest.approx(0.8)
+    engine.clock.advance(0.7)
+    assert worker._idle_wait_seconds() == 0.25
+    engine.setting("backoff_until", None)
+    waits = []
+
+    class StopAfterWait:
+        def is_set(self):
+            return bool(waits)
+
+        def wait(self, seconds):
+            waits.append(seconds)
+
+    worker._stop = StopAfterWait()
+    worker._loop()
+    assert waits == [2.0]
+
+
+def test_stop_interrupts_long_idle_event_wait(engine, monkeypatch):
+    import threading
+
+    worker = engine.worker()
+    waiting = threading.Event()
+    real_wait = worker._stop.wait
+
+    def observed_wait(seconds):
+        assert seconds == 2.0
+        waiting.set()
+        return real_wait(seconds)
+
+    monkeypatch.setattr(worker._stop, "wait", observed_wait)
+    worker.start()
+    try:
+        assert waiting.wait(1)
+        worker._stop.set()
+        worker._thread.join(0.5)
+        assert not worker._thread.is_alive()
+    finally:
+        worker.stop()

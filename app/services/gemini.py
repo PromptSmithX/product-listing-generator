@@ -199,6 +199,9 @@ def classify_error(exc: Exception) -> GeminiError:
         return GeminiTimeoutError()
     if isinstance(exc, network_types):
         return GeminiServerError()
+    if not isinstance(exc, errors.APIError):
+        # Programming/SDK misuse errors must not consume additional reservations.
+        return GeminiRequestError("bad_request")
     code = getattr(exc, "code", None)
     response = getattr(exc, "response", None)
     code = code or getattr(response, "status_code", None)
@@ -250,6 +253,6 @@ def classify_error(exc: Exception) -> GeminiError:
         return GeminiRequestError("bad_request")
     if code == 408 or status == "DEADLINE_EXCEEDED":
         return GeminiTimeoutError()
-    if isinstance(exc, errors.APIError) or code >= 500:
+    if code >= 500:
         return GeminiServerError(retry_after_seconds=delay)
-    return GeminiServerError()
+    return GeminiRequestError("bad_request")

@@ -1,4 +1,4 @@
-﻿"""Canonical input cache, restricted to an owner's approved current revisions."""
+"""Canonical input cache, restricted to an owner's approved current revisions."""
 import hashlib
 import json
 from contextlib import closing

@@ -1,4 +1,4 @@
-﻿"""Authenticated durable job operations; no provider calls in request handlers."""
+"""Authenticated durable job operations; no provider calls in request handlers."""
 from contextlib import closing
 from typing import Literal
 

@@ -1,4 +1,4 @@
-﻿"""Persistent sequential queue, immutable inputs, conservative quota accounting."""
+"""Persistent sequential queue, immutable inputs, conservative quota accounting."""
 import hashlib
 import json
 import logging
@@ -180,9 +180,32 @@ class Worker:
         self._dispatch_lock = threading.Lock()
         self._last_purge_date: str | None = None
         with tx_immediate(settings=settings) as conn:
-            now = utcnow(clock)
-            conn.execute("UPDATE api_attempts SET result_code='interrupted',error_code='interrupted',finished_at=? WHERE finished_at IS NULL AND job_id IN (SELECT id FROM jobs WHERE state='running')", (now,))
-            conn.execute("UPDATE jobs SET state='interrupted',error_code='interrupted',error_message='Request outcome is unknown; explicit retry is required.',lease_until=NULL,finished_at=?,updated_at=? WHERE state='running'", (now, now))
+            self._interrupt_running(conn, utcnow(clock), expired_only=False)
+
+    def _interrupt_running(self, conn, timestamp: str, *, expired_only: bool) -> int:
+        """Preserve unknown dispatch outcomes without ever requeuing them."""
+        condition = "state='running'"
+        parameters = ()
+        if expired_only:
+            condition += " AND lease_until<?"
+            parameters = (timestamp,)
+        conn.execute("UPDATE api_attempts SET result_code='interrupted',error_code='interrupted',finished_at=? WHERE finished_at IS NULL AND job_id IN (SELECT id FROM jobs WHERE " + condition + ")", (timestamp, *parameters))
+        return conn.execute("UPDATE jobs SET state='interrupted',error_code='interrupted',error_message='Request outcome is unknown; explicit retry is required.',retry_at=NULL,lease_until=NULL,finished_at=?,updated_at=? WHERE " + condition, (timestamp, timestamp, *parameters)).rowcount
+
+    def _due_promotions(self, conn, runtime: dict[str, Any], timestamp: str) -> list[str]:
+        due_ids = [row[0] for row in conn.execute("SELECT id FROM jobs WHERE state='retry_wait' AND retry_at<=?", (timestamp,))]
+        if runtime.get("auto_resume_after_reset", True):
+            for job in conn.execute("SELECT * FROM jobs WHERE state='waiting_quota'"):
+                due = job["retry_at"] is not None and job["retry_at"] <= timestamp
+                # Application allowance increases can release a job before reset.
+                # Provider RPD blocks retain their persisted deadline.
+                if not due and job["error_code"] in {"rpd", "user_cap"}:
+                    usage = self.limiter._usage(conn, job["user_id"])
+                    cap = runtime.get("per_user_daily_cap")
+                    due = usage["used"] + usage["external"] < usage["rpd"] and (cap is None or usage["user_used"] < int(cap))
+                if due:
+                    due_ids.append(job["id"])
+        return due_ids
 
     def _load_images(self, snapshot: dict[str, Any]) -> list[tuple[bytes, str]]:
         root = self.settings.DATA_DIR.resolve()
@@ -220,24 +243,23 @@ class Worker:
     def _run_once(self) -> bool:
         self._purge()
         now = utcnow(self.clock)
-        with tx_immediate(settings=self.settings) as conn:
+        # An idle poll only reads. Recheck due transitions under a write lock
+        # because HTTP cancellation/settings changes may race this observation.
+        with closing(connect(self.settings)) as conn:
             runtime = runtime_settings(conn)
-            promoted = conn.execute("UPDATE jobs SET state='queued',updated_at=? WHERE state='retry_wait' AND retry_at<=?", (now, now)).rowcount
-            if runtime.get("auto_resume_after_reset", True):
-                waiting = list(conn.execute("SELECT * FROM jobs WHERE state='waiting_quota'"))
-                for waiting_job in waiting:
-                    due = waiting_job["retry_at"] is not None and parse_utc(waiting_job["retry_at"]) <= self.clock.now_utc()
-                    # An administrator may raise an application allowance before reset.
-                    # Provider RPD blocks still wait for their persisted deadline.
-                    if not due and waiting_job["error_code"] in {"rpd", "user_cap"}:
-                        usage = self.limiter._usage(conn, waiting_job["user_id"])
-                        cap = runtime.get("per_user_daily_cap")
-                        due = usage["used"] + usage["external"] < usage["rpd"] and (cap is None or usage["user_used"] < int(cap))
-                    if due:
-                        conn.execute("UPDATE jobs SET state='queued',updated_at=? WHERE id=?", (now, waiting_job["id"]))
-                        promoted += 1
+            due_ids = self._due_promotions(conn, runtime, now)
+            expired = conn.execute("SELECT 1 FROM jobs WHERE state='running' AND lease_until<? LIMIT 1", (now,)).fetchone() is not None
             candidates = list(conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created_at,id"))
             last = runtime.get("last_dispatched_user_id")
+        promoted = interrupted = 0
+        if due_ids or expired:
+            with tx_immediate(settings=self.settings) as conn:
+                runtime = runtime_settings(conn)
+                interrupted = self._interrupt_running(conn, now, expired_only=True)
+                for job_id in self._due_promotions(conn, runtime, now):
+                    promoted += conn.execute("UPDATE jobs SET state='queued',updated_at=? WHERE id=? AND state IN ('retry_wait','waiting_quota')", (now, job_id)).rowcount
+                candidates = list(conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created_at,id"))
+                last = runtime.get("last_dispatched_user_id")
         # Round robin by user's oldest queued item, preserving FIFO within user.
         heads = {}
         for job in candidates:
@@ -245,7 +267,7 @@ class Worker:
         users = sorted(heads)
         if last is not None:
             users = [u for u in users if u > last] + [u for u in users if u <= last]
-        progressed = promoted > 0
+        progressed = promoted > 0 or interrupted > 0
         for user_id in users:
             job = heads[user_id]
             snapshot = json.loads(job["input_snapshot_json"])
@@ -374,11 +396,26 @@ class Worker:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            delay = 2.0
             try:
-                self.run_once()
+                progressed = self.run_once()
+                delay = 0.25 if progressed else self._idle_wait_seconds()
             except Exception as exc:
                 logger.error("Worker iteration failed (%s)", type(exc).__name__)
-            self._stop.wait(0.25)
+            self._stop.wait(delay)
+
+    def _idle_wait_seconds(self) -> float:
+        """Bound idle polling while Event.wait keeps shutdown immediate."""
+        now = utcnow(self.clock)
+        with closing(connect(self.settings)) as conn:
+            runtime = runtime_settings(conn)
+            states = ("retry_wait", "waiting_quota") if runtime.get("auto_resume_after_reset", True) else ("retry_wait",)
+            placeholders = ",".join("?" for _ in states)
+            retry = conn.execute("SELECT MIN(retry_at) FROM jobs WHERE state IN (" + placeholders + ") AND retry_at>?", (*states, now)).fetchone()[0]
+            lease = conn.execute("SELECT MIN(lease_until) FROM jobs WHERE state='running' AND lease_until>?", (now,)).fetchone()[0]
+        deadlines = [parse_utc(value) for value in (retry, lease, runtime.get("backoff_until")) if value and value > now]
+        remaining = min((deadline - self.clock.now_utc()).total_seconds() for deadline in deadlines) if deadlines else 2.0
+        return max(0.25, min(2.0, remaining))
 
     def stop(self) -> None:
         self._stop.set()

@@ -1,4 +1,4 @@
-﻿"""Local quota estimates only; polling never contacts Google."""
+"""Local quota estimates only; polling never contacts Google."""
 from fastapi import APIRouter, Depends, Request
 from app.auth import require_user
 from app.services.rate_limiter import RateLimiter

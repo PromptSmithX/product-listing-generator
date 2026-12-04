@@ -1,4 +1,4 @@
-﻿from tests.test_queue import engine
+from tests.test_queue import engine
 
 
 def test_quota_exact_shape_local_only(engine,staff_client):

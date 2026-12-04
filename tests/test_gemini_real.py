@@ -1,4 +1,4 @@
-﻿"""SDK boundary tests use mocked response objects, never network transport."""
+"""SDK boundary tests use mocked response objects, never network transport."""
 import json
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -122,3 +122,27 @@ def test_pinned_sdk_retry_policy_has_one_attempt():
     with pytest.raises(errors.APIError):
         tenacity.Retrying(**retry_args(HttpRetryOptions(attempts=1)))(mocked_sdk_request)
     assert calls==[1]
+
+
+@pytest.mark.parametrize("exception_type", [TypeError, AttributeError, KeyError, ValueError, RuntimeError])
+def test_local_errors_are_sanitized_and_nonretryable(exception_type):
+    error = exception_type("SECRET key and private prompt")
+    error.code = 503  # A coincidental code attribute does not make this a provider error.
+    classified = classify_error(error)
+    assert classified.kind == "bad_request"
+    assert "SECRET" not in str(classified) and "prompt" not in str(classified)
+
+
+@pytest.mark.parametrize("code", [409, 422, 0])
+def test_nonserver_provider_errors_are_not_retried(code):
+    assert classify_error(errors.APIError(code, {})).kind == "bad_request"
+
+
+def test_sdk_misuse_does_not_become_server_error(real):
+    client, _ = real
+    client.client.models.generate_content.side_effect = TypeError("SECRET SDK argument")
+    with pytest.raises(Exception) as caught:
+        client.generate(system_prompt="base", task_data={}, images=[], refresh=False)
+    assert caught.value.kind == "bad_request"
+    assert client.client.models.generate_content.call_count == 1
+    assert "SECRET" not in str(caught.value)
