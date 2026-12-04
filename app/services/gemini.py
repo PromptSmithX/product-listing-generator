@@ -1,6 +1,10 @@
 """Provider boundary: deterministic offline fake and typed, sanitized failures."""
 import copy
+import json
 import re
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Iterable, Literal, Protocol
@@ -120,14 +124,132 @@ class FakeGeminiClient:
 
 class RealGeminiClient:
     def __init__(self, settings: Settings) -> None:
-        """T2: configure google-genai, attempts=1, timeout; never expose the key."""
-        raise NotImplementedError
+        from google import genai
+        from google.genai import types
+
+        self.model = settings.GEMINI_MODEL
+        self.client = genai.Client(
+            api_key=settings.GEMINI_API_KEY.get_secret_value(),
+            http_options=types.HttpOptions(timeout=int(settings.REQUEST_TIMEOUT_SECONDS * 1000),
+                                           retry_options=types.HttpRetryOptions(attempts=1)),
+        )
 
     def generate(self, *, system_prompt: str, task_data: dict[str, Any], images: list[tuple[bytes, str]], refresh: bool) -> GeminiResult:
-        """T2: structured output, MINIMAL thinking, one request, sanitized errors."""
-        raise NotImplementedError
+        from google.genai import types
+
+        schema = RefreshMetadata if refresh else Metadata
+        started = time.monotonic()
+        try:
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=[types.Part.from_text(text=json.dumps(task_data, ensure_ascii=False)),
+                          *[types.Part.from_bytes(data=raw, mime_type=mime) for raw, mime in images]],
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt, response_mime_type="application/json",
+                    response_schema=schema, temperature=0.2, max_output_tokens=4096,
+                    thinking_config=types.ThinkingConfig(thinking_level="MINIMAL")),
+            )
+            feedback = getattr(response, "prompt_feedback", None)
+            block = _enum_name(getattr(feedback, "block_reason", None))
+            if block and block not in {"BLOCK_REASON_UNSPECIFIED", "UNSPECIFIED", "0"}:
+                raise GeminiOutputError("safety")
+            candidates = getattr(response, "candidates", None) or []
+            finish = _enum_name(getattr(candidates[0], "finish_reason", None)) if candidates else ""
+            if finish in {"SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY"}:
+                raise GeminiOutputError("safety")
+            if finish == "MAX_TOKENS":
+                raise GeminiOutputError("truncated")
+            raw_text = response.text
+            if not raw_text or not raw_text.strip():
+                raise GeminiOutputError("empty")
+            try:
+                parsed = schema.model_validate_json(raw_text)
+            except ValueError:
+                raise GeminiOutputError("invalid_json") from None
+            usage = getattr(response, "usage_metadata", None)
+            return GeminiResult(parsed=parsed, raw_text=raw_text, finish_reason=finish or "STOP",
+                                input_tokens=getattr(usage, "prompt_token_count", 0) or 0,
+                                output_tokens=getattr(usage, "candidates_token_count", 0) or 0,
+                                latency_ms=max(0, int((time.monotonic() - started) * 1000)))
+        except Exception as exc:
+            raise classify_error(exc) from None
+
+
+def _enum_name(value: Any) -> str:
+    return str(getattr(value, "value", value) or "").rsplit(".", 1)[-1].upper()
 
 
 def classify_error(exc: Exception) -> GeminiError:
-    """T2: classify SDK failure/RetryInfo without including raw error text or key."""
-    raise NotImplementedError
+    """Read structured provider fields only; never propagate provider messages."""
+    import httpx
+    from google.genai import errors
+
+    if isinstance(exc, GeminiError):
+        return exc
+    timeout_types: tuple[type[Exception], ...] = (TimeoutError, httpx.TimeoutException)
+    network_types: tuple[type[Exception], ...] = (httpx.TransportError, ConnectionError)
+    # google-genai 3.7 uses httpx2; applications can still inject httpx errors.
+    try:
+        import httpx2
+        timeout_types += (httpx2.TimeoutException,)
+        network_types += (httpx2.TransportError,)
+    except ImportError:
+        pass
+    if isinstance(exc, timeout_types):
+        return GeminiTimeoutError()
+    if isinstance(exc, network_types):
+        return GeminiServerError()
+    code = getattr(exc, "code", None)
+    response = getattr(exc, "response", None)
+    code = code or getattr(response, "status_code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    details = getattr(exc, "details", None) or []
+    if isinstance(details, dict):
+        envelope = details.get("error", details)
+        details = envelope.get("details", [envelope]) if isinstance(envelope, dict) else []
+    delay = None
+    quota_ids: list[str] = []
+    for detail in details:
+        if not isinstance(detail, dict):
+            continue
+        value = detail.get("retryDelay", detail.get("retry_delay"))
+        try:
+            if isinstance(value, dict):
+                delay = float(value.get("seconds", 0)) + float(value.get("nanos", 0)) / 1e9
+            elif value is not None:
+                delay = float(str(value).removesuffix("s"))
+        except (ValueError, TypeError):
+            pass
+        for violation in detail.get("violations", []):
+            quota_ids.extend(str(violation.get(k, "")) for k in ("quotaId", "quota_id", "quotaMetric", "quota_metric"))
+    headers = getattr(response, "headers", {}) or {}
+    try:
+        header_delay = float(headers.get("Retry-After", headers.get("retry-after")))
+        delay = max(delay or 0, header_delay)
+    except (ValueError, TypeError):
+        try:
+            retry_date = parsedate_to_datetime(headers.get("Retry-After", headers.get("retry-after")))
+            if retry_date.tzinfo is not None:
+                delay = max(delay or 0, (retry_date - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, AttributeError):
+            pass
+    delay = max(0, delay) if delay is not None else None
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        code = 0
+    if code == 429 or status == "RESOURCE_EXHAUSTED":
+        quota = " ".join(quota_ids).lower().replace("_", "")
+        kind = "rate_rpd" if "perday" in quota else "rate_rpm" if "perminute" in quota else "rate_unknown"
+        return GeminiRateLimitError(kind, retry_after_seconds=delay)
+    if code in {401, 403} or status in {"UNAUTHENTICATED", "PERMISSION_DENIED"}:
+        return GeminiRequestError("auth")
+    if code == 404 or status == "NOT_FOUND":
+        return GeminiRequestError("model_not_found")
+    if code == 400 or status == "INVALID_ARGUMENT":
+        return GeminiRequestError("bad_request")
+    if code == 408 or status == "DEADLINE_EXCEEDED":
+        return GeminiTimeoutError()
+    if isinstance(exc, errors.APIError) or code >= 500:
+        return GeminiServerError(retry_after_seconds=delay)
+    return GeminiServerError()
