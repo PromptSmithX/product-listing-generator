@@ -96,6 +96,22 @@ configuration failure, dependency-install skip on the next run, mock migration,
 interactive admin prompt and dotenv bind address. It intentionally supplies EOF
 before admin creation, so no server or provider is started.
 
+An additional offline Windows check ran the real `start.bat` in a temporary
+installation with stub launcher/CLI/Uvicorn modules. All eight cases passed:
+
+- Preparation, migration, admin, address and server failures each exited 1 and
+  displayed the pause prompt.
+- Normal server exit returned 0 and displayed the pause prompt.
+- A changed requirements hash invoked pip with `PIP_NO_INDEX=1` and updated the
+  stamp after successful installation of already-installed dependencies.
+- An intentionally unavailable package failed offline, displayed the pause
+  prompt and preserved the previous stamp.
+
+Temporary logs and machine-readable results are under
+`.pytest_cache/t6-startup-exits-cb5624ca/`; the real requirements stamp was restored
+after the check. No application server or provider was started. This follow-up
+changed only this report; the full-suite result above remains applicable.
+
 No live Gemini request was made. `tests/live/test_smoke.py` is unchanged and remains
 opt-in; the full-suite run explicitly disables RUN_LIVE_GEMINI. The coordinator
 still needs to review this commit and run its one authorized live request.
