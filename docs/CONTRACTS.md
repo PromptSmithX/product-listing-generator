@@ -1,9 +1,9 @@
 # Shared implementation contracts
 
-T1 implements configuration, DB/migrations, clock, schemas, authentication, CLI,
-app lifecycle/security and offline Gemini fake. This document freezes the service
-and HTTP boundaries for T2/T3/T4. Routes other than auth are intentionally empty
-until their owner implements them. No stub endpoint is presented as working.
+The integrated app implements configuration, DB/migrations, clock, authentication,
+content services, a persistent quota-controlled worker, HTTP/UI and administration.
+This document records the final service and HTTP boundaries. Historical T1/T2/T3/T4
+completion notes below describe the original implementation stages.
 
 ## Ownership
 
@@ -37,7 +37,9 @@ the cache for tests/CLI. App instances retain their explicit settings.
 `Settings(_cookie_secure=True, ...)` can force Secure cookies behind a trusted
 HTTPS deployment without adding an environment key; otherwise request HTTPS
 sets Secure. Do not trust arbitrary forwarded-proto headers. Whole request body
-cap = IMAGE_MAX_BYTES * MAX_FILES_PER_UPLOAD + 1 MiB. Image limits still apply
+cap = IMAGE_MAX_BYTES * MAX_FILES_PER_UPLOAD + 1 MiB. MAX_FILES_PER_UPLOAD defaults
+to 20 and validates 1..20, so the default body cap is 201 MiB (previously ~1 GiB).
+UI batches respect the server value rendered as a body data attribute. Image limits still apply
 individually in T3, and combined inline images have a separate 12 MiB cap.
 
 `Clock` protocol: `now_utc() -> datetime`, `monotonic() -> float`,
@@ -66,16 +68,25 @@ A pending upgrade on a nonempty existing DB first uses sqlite backup API into
 `backup(dest: Path|str, settings=None) -> Path` and
 `restore(src: Path|str, settings=None) -> None` use sqlite backup API. Restore
 requires an integrity-checked application backup and a stopped application;
-the CLI takes the worker lock. These helpers copy **DB only**, not image/export
-directories. An operator must back up/restore those directories consistently too.
+the CLI takes the worker lock. These low-level helpers copy **DB only** and remain
+used by pre-migration snapshots. The CLI `backup --dest DIRECTORY` / `restore
+--src DIRECTORY` instead use services.storage backup_bundle/restore_bundle: a
+directory with database.sqlite3, images/, exports/, manifest.json (SHA256, format
+and mock-mode marker). Both CLI actions require the entire HTTP server stopped
+and refuse an occupied worker lock. Bundle restore validates hashes, DB integrity,
+foreign keys and mode before staging replacement files; rollback restores prior
+directories/DB on a replacement error. SQLite source backups open immutable/read-only
+so validation/restore does not create WAL/SHM files in an integrity-checked bundle.
+Windows staged copies support extended paths beyond MAX_PATH. Existing backup
+destinations and destinations inside images/exports are rejected. .env stays separate.
 
 `create_app(settings=None, gemini_client=None, clock=None, start_worker=True)`
 defers normal settings validation to lifespan (import/factory construction needs
 no .env), migrates before serving, then calls `services.queue.start_worker` only
 while holding `DATA_DIR/worker.lock`. Lock contention logs and refuses the second
 worker. `.state.worker_running` is false until the hook succeeds; worker `.stop()`
-must join before lock release. The T1 queue hook intentionally raises
-NotImplementedError and is caught during foundation startup.
+must join before lock release. The implemented hook starts the real sequential
+worker; SystemClock scheduling is verified against a real mock Uvicorn server.
 
 `auth.hash_password(password) -> str` requires 10..1024 characters and Argon2id;
 `verify_password(password, encoded) -> bool`. `create_user(username,password,
@@ -205,8 +216,8 @@ mutations in audit_logs.sanitized_details_json (no passwords or key values).
 
 ## Service signatures (authoritative)
 
-Bodies in T1 raise NotImplementedError except the Gemini boundary/error types and
-FakeGeminiClient. Implement these signatures without breaking other workers.
+These service boundaries are implemented and tested together in T5; keep their
+signatures compatible when changing an implementation.
 `Any` below is JSON-compatible data unless specified otherwise.
 
 ```python
@@ -276,6 +287,8 @@ def start_worker(*, settings: Settings, gemini_client: GeminiClient | None,
 # run_once progresses at most one dispatch, allows deterministic fake-clock tests;
 # enqueue_jobs(mode="test_api", product_ids=[]) creates one productless admin job;
 # user role must be admin. Its idempotency_key uses jobs_test_idempotency.
+# Snapshot/job mode stays test_api; build_task_data receives generate_all, a
+# supported content mode. Worker supplies one deterministic generated 8x8 PNG.
 # fair FIFO round robin per user. start_worker chooses fake iff GEMINI_MOCK, unless
 # a client is injected. Retry 5s/15s+jitter within total max 3, honor Retry-After,
 # RPM/RPD distinction, auth/model404 global pause, safety no retry, parse/truncated
@@ -654,8 +667,9 @@ sets a unique base temp inside ignored `.pytest_cache/tmp/` unless a caller
 provided --basetemp. This keeps the exact `python -m pytest -q` command usable.
 Python 3.14 was available and used; 3.12+ syntax is retained. The factory can be
 constructed without an APP_SECRET_KEY; starting it still validates the secret.
-Backup/restore roundtrip tests cover DB revisions/jobs/quota; image directory
-restoration remains an operator responsibility rather than a DB helper feature.
+Backup/restore roundtrip tests cover DB revisions/jobs/quota and, in T5 integration,
+CLI bundles including byte-identical image and export directories. Low-level DB
+helpers remain database-only; operators stop the server before a bundle snapshot.
 
 ## T1 completion report
 
@@ -745,8 +759,8 @@ uses an ignored per-run temp directory because the shared host temp ACL denied
 access. Added products profile/language/type fields and revision errors_json/
 cache_key to support the agreed downstream validation/cache/staleness contracts.
 Secure cookies can be forced by a constructor-only option without adding an
-extra environment key. All other work follows the design; real Gemini, engine,
-content endpoints, UI and administration remain intentional T2/T3/T4 stubs.
+extra environment key. At T1 completion, real Gemini, engine, content endpoints,
+UI and administration were reserved for T2/T3/T4; they are now implemented.
 
 ### Coordinator addition: reject current revision
 
@@ -776,3 +790,35 @@ not replace the queue's existing empty-images/evidence rules. T2/T5 calls it in
 `queue._snapshot` before cache lookup/job insertion, including evidence-based
 refreshes. Full-image requests check ownership first, then return 410
 `image_purged` for marked images; thumbnail requests remain usable.
+
+### Final T5 delivery behavior
+
+Product refresh responses serialize job rows through queue.serialize_job, exactly
+like /api/jobs; input snapshots, business/system prompts and raw provider text
+never appear in staff responses. Test API maps its task builder input to the
+supported generate_all content mode and sends one generated tiny PNG through the
+same worker/limiter. API-key rotation swaps the actual Worker.client while paused;
+persisted runtime quota edits affect that worker's limiter immediately.
+
+WORKER_CONCURRENCY accepts dotenv string "1" and still rejects other concurrency
+values. The request security middleware contains unexpected exceptions before
+Uvicorn can log their text/traceback, emits a generic 500 and keeps CSP/security
+headers. It logs only the exception class. A stream that already started is closed
+without exposing error text.
+
+start.bat/start.sh enter their own directory, select Python >=3.12, create the
+venv/install requirements, prepare .env/secret, run app.cli migrate, create the
+first admin interactively, then start one Uvicorn process and open the browser.
+The shared app.launcher reads dotenv through Settings, never shell-evaluates it.
+Missing .env is copied from .env.example and startup stops for operator review.
+
+tests/test_e2e.py exercises real HTTP/services without cross-module monkeypatches:
+partial uploads/merge/generate/edit/refresh/approve/safe exports/ownership/audit,
+immutable prompt/profile snapshots, approved cache reuse, purge guards, 100-product
+RPM limits, restart interruption/quota persistence, key rotation/Test API/runtime
+limiter and CLI DB+images+exports restore. scripts/mock_server_smoke.py verifies an
+actual Uvicorn process and SystemClock worker with >=5s dispatch spacing, then
+stops it. scripts/verify_windows_startup.py verifies start.bat from a different cwd
+and installation path containing spaces through the interactive first-admin prompt.
+tests/live/test_smoke.py is skipped unless RUN_LIVE_GEMINI=1 and GEMINI_API_KEY are
+set; it consumes one real reservation/request and has not been run for delivery.

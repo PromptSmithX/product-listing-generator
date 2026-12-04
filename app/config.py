@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     IMAGE_MAX_BYTES: int = Field(default=10485760, gt=0)
     IMAGE_MAX_PIXELS: int = Field(default=40000000, gt=0)
     MAX_IMAGES_PER_PRODUCT: int = Field(default=4, gt=0)
-    MAX_FILES_PER_UPLOAD: int = Field(default=100, gt=0)
+    MAX_FILES_PER_UPLOAD: int = Field(default=20, gt=0, le=20)
     DEFAULT_LANGUAGE: str = "en-US"
     GEMINI_MOCK: bool = False
     DATA_DIR: Path = Path("./data")
@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     @classmethod
     def blank_tpm(cls, value: Any) -> Any:
         return None if value == "" else value
+
+    @field_validator("WORKER_CONCURRENCY", mode="before")
+    @classmethod
+    def literal_concurrency_from_env(cls, value: Any) -> Any:
+        # BaseSettings supplies dotenv/environment scalars as strings. Literal[int]
+        # otherwise rejects the documented WORKER_CONCURRENCY=1 configuration.
+        return 1 if value == "1" else value
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Settings":

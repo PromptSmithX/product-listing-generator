@@ -10,9 +10,10 @@ from pydantic import ValidationError
 from app.auth import create_user, hash_password
 from app.clock import SystemClock
 from app.config import get_settings
-from app.db import backup, migrate, restore, tx_immediate
+from app.db import migrate, tx_immediate
 from app.main import WorkerFileLock
 from app.models import Role, utcnow
+from app.services.storage import backup_bundle, restore_bundle
 
 
 def read_password() -> str:
@@ -63,18 +64,24 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "backup":
             if not settings.db_path.is_file():
                 raise ValueError("Initialize the database first")
-            dest = args.dest or settings.DATA_DIR / "backups" / f"backup-{clock.now_utc():%Y%m%dT%H%M%S%fZ}.sqlite3"
-            backup(dest, settings)
-            print(f"Database backup written: {dest}")
+            dest = args.dest or settings.DATA_DIR / "backups" / f"backup-{clock.now_utc():%Y%m%dT%H%M%S%fZ}"
+            lock = WorkerFileLock(settings.DATA_DIR / "worker.lock")
+            if not lock.acquire():
+                raise ValueError("Stop the application before backing up")
+            try:
+                backup_bundle(dest, settings)
+            finally:
+                lock.release()
+            print(f"Database, images and exports backup written: {dest}")
         elif args.command == "restore":
             lock = WorkerFileLock(settings.DATA_DIR / "worker.lock")
             if not lock.acquire():
                 raise ValueError("Stop the application worker before restoring")
             try:
-                restore(args.src, settings)
+                restore_bundle(args.src, settings)
             finally:
                 lock.release()
-            print("Database restored. Image storage must be restored separately.")
+            print("Database, images and exports restored.")
         return 0
     except ValidationError:
         print("Invalid configuration. Check required settings and quota limits.", file=sys.stderr)

@@ -230,8 +230,9 @@ async function upload(files) {
   }
   try {
     // Bounded batches use server upload limits. Uploaded products never auto-generate.
-    for (let start = 0; start < images.length; start += 20) {
-      const chunk = images.slice(start, start + 20);
+    const batchSize = Math.min(20, Math.max(1, Number(document.body.dataset.maxFilesPerUpload) || 20));
+    for (let start = 0; start < images.length; start += batchSize) {
+      const chunk = images.slice(start, start + batchSize);
       const form = new FormData(); chunk.forEach((file) => form.append('files', file, file.name));
       form.set('profile_id', $('profile-select').value); form.set('language', $('language-select').value); form.set('product_type', $('product-type').value || 'Auto'); form.set('verified_facts', JSON.stringify(facts));
       $('upload-label').textContent = `Đang tải ${completed + 1}–${completed + chunk.length} / ${images.length} ảnh…`;

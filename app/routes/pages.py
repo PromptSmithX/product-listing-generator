@@ -15,7 +15,8 @@ templates = Jinja2Templates(directory=str(ROOT_DIR / "app/templates"))
 def page_context(request: Request, user: dict[str, Any] | None) -> dict[str, Any]:
     settings = request.app.state.settings
     return {"user": user, "model": settings.GEMINI_MODEL, "mock": settings.GEMINI_MOCK,
-            "app_rpm": settings.APP_RPM, "app_rpd": settings.APP_RPD}
+            "app_rpm": settings.APP_RPM, "app_rpd": settings.APP_RPD,
+            "max_files_per_upload": settings.MAX_FILES_PER_UPLOAD}
 
 
 @router.get("/login", include_in_schema=False)

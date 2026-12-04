@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.config import Settings, get_settings, override_settings
+from app.config import ROOT_DIR, Settings, get_settings, override_settings
 
 
 def test_defaults_and_mock_db(data_dir):
@@ -42,3 +42,11 @@ def test_override_and_secrets_redacted(settings):
     assert "must-not-leak" not in repr(replacement)
     assert "must-not-leak" not in replacement.model_dump_json()
     override_settings(settings)
+
+
+def test_delivery_env_example_parses_all_documented_values(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text((ROOT_DIR / ".env.example").read_text(encoding="utf-8").replace("APP_SECRET_KEY=\n", "APP_SECRET_KEY=explicit-offline-test-secret\n"), encoding="utf-8")
+    cfg = Settings(_env_file=path)
+    assert cfg.WORKER_CONCURRENCY == 1 and cfg.MAX_FILES_PER_UPLOAD == 20
+    assert cfg.GEMINI_TPM_LIMIT is None and cfg.GEMINI_MOCK is False

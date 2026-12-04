@@ -4,6 +4,7 @@ import json
 import logging
 import random
 import threading
+from io import BytesIO
 from contextlib import closing
 from datetime import timedelta
 from typing import Any
@@ -72,11 +73,12 @@ def _snapshot(conn, product, mode: str, settings: Settings) -> dict[str, Any]:
             except ValueError:
                 pass
     image_rows = list(conn.execute("SELECT * FROM product_images WHERE product_id=? ORDER BY sort_order,id", (product["id"],))) if product else []
+    images.ensure_images_available(image_rows, settings=settings)
     if product and not image_rows and evidence is None:
         raise ApiError(422, "images_required", "Product images or stored evidence are required.")
     if len(image_rows) > settings.MAX_IMAGES_PER_PRODUCT:
         raise ApiError(422, "too_many_images", "Product image limit exceeded.")
-    task = prompts.build_task_data(mode=mode, profile=profile, verified_facts=facts, language=language,
+    task = prompts.build_task_data(mode="generate_all" if mode == "test_api" else mode, profile=profile, verified_facts=facts, language=language,
                                    product_type=product["product_type"] if product else "Auto", approved_title=title, visual_evidence=evidence)
     composed_hash = hashlib.sha256(system.replace("\r\n", "\n").encode("utf-8")).hexdigest()
     key = cache.make_cache_key(image_hashes=[r["sha256"] for r in image_rows], facts={"verified_facts": facts, "product_type": product["product_type"] if product else "Auto"},
@@ -208,6 +210,12 @@ class Worker:
         return due_ids
 
     def _load_images(self, snapshot: dict[str, Any]) -> list[tuple[bytes, str]]:
+        if snapshot["mode"] == "test_api":
+            # A tiny deterministic image exercises the same multimodal request path.
+            from PIL import Image
+            buffer = BytesIO()
+            Image.new("RGB", (8, 8), (40, 120, 200)).save(buffer, "PNG")
+            return [(buffer.getvalue(), "image/png")]
         root = self.settings.DATA_DIR.resolve()
         parts = []
         for image in snapshot["images"]:

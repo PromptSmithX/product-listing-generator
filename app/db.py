@@ -69,7 +69,7 @@ def restore(src: Path | str, settings: Settings | None = None) -> None:
     source_path = Path(src).resolve()
     if not source_path.is_file() or source_path == cfg.db_path.resolve():
         raise ValueError("Restore source must be an existing separate database")
-    with closing(sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)) as source:
+    with closing(sqlite3.connect(source_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
         if source.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("Backup integrity check failed")
         if not source.execute("SELECT 1 FROM sqlite_master WHERE name='schema_migrations'").fetchone():

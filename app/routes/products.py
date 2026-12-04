@@ -413,7 +413,7 @@ def refresh_product(product_id: str, body: RefreshRequest, request: Request, use
     if not body.confirm_quota:
         raise ApiError(422, "validation_failed", "Confirm quota use before refresh.")
     jobs = queue.enqueue_jobs(product_ids=[product_id], user=user, mode="refresh_from_title", idempotency_key=body.idempotency_key, settings=request.app.state.settings, clock=request.app.state.clock)
-    return {"items": jobs, "accepted": len(jobs)}
+    return {"items": [queue.serialize_job(job) for job in jobs], "accepted": len(jobs)}
 
 
 @router.delete("/api/products/{product_id}")

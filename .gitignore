@@ -1,5 +1,8 @@
 .venv/
 .env
+.env.*
+!.env.example
+.env-*.tmp
 data/
 exports/
 __pycache__/

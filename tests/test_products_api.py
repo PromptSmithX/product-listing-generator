@@ -141,22 +141,21 @@ def test_merge_order_limits_versions_and_history(staff_client, tiny_png, setting
     assert response.status_code == 409
 
 
-def test_refresh_delegates_exact_title_and_no_title_409(staff_client, tiny_png, monkeypatch):
+def test_refresh_delegates_exact_title_and_no_title_409(staff_client, tiny_png, db):
     product = upload(staff_client, tiny_png)
     url = f'/api/products/{product["id"]}/refresh'
     assert staff_client.post(url, json={"revision_id": "none", "idempotency_key": "k", "confirm_quota": True}).status_code == 409
     product = save(staff_client, product)
-    calls = []
-    def fake_enqueue(**kwargs):
-        calls.append(kwargs)
-        return [{"id": "job"}]
-    monkeypatch.setattr("app.routes.products.queue.enqueue_jobs", fake_enqueue)
     body = {"revision_id": product["current_revision_id"], "idempotency_key": "k", "confirm_quota": True}
     response = staff_client.post(url, json=body)
     assert response.status_code == 202
-    assert response.json() == {"items": [{"id": "job"}], "accepted": 1}
-    assert calls[0]["mode"] == "refresh_from_title" and calls[0]["product_ids"] == [product["id"]]
-    assert "title" not in calls[0]
+    result = response.json()
+    assert result["accepted"] == 1
+    job = result["items"][0]
+    assert job["mode"] == "refresh_from_title" and job["product_id"] == product["id"]
+    assert "input_snapshot_json" not in job and "system_prompt" not in response.text
+    snapshot = json.loads(db.execute("SELECT input_snapshot_json FROM jobs WHERE id=?", (job["id"],)).fetchone()[0])
+    assert snapshot["task_data"]["approved_title"] == product["current_revision"]["title"]
     assert staff_client.post(url, json={**body, "confirm_quota": False}).status_code == 422
 
 
@@ -275,11 +274,12 @@ def test_decode_releases_event_loop_and_sqlite_writer(staff_client, tiny_png, se
 
 
 def test_upload_db_failure_rolls_back_and_cleans_files(staff_client, tiny_png, settings, db):
-    import sqlite3
     db.execute("""CREATE TRIGGER fail_upload BEFORE INSERT ON products WHEN NEW.display_name='fail.png'
                   BEGIN SELECT RAISE(ABORT,'test insert failure'); END""")
-    with pytest.raises(sqlite3.IntegrityError):
-        staff_client.post("/api/products", files=[("files", ("good.png", tiny_png)), ("files", ("fail.png", tiny_png))])
+    response = staff_client.post("/api/products", files=[("files", ("good.png", tiny_png)), ("files", ("fail.png", tiny_png))])
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "internal_error"
+    assert "test insert failure" not in response.text
     assert db.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0
     assert db.execute("SELECT COUNT(*) FROM product_images").fetchone()[0] == 0
     assert not list((settings.DATA_DIR / "images").rglob("*.*"))
