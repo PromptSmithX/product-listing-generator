@@ -11,13 +11,18 @@ from app.main import WorkerFileLock
 from app.models import utcnow
 
 
+def _migration_versions():
+    return sorted({int(path.name.split("_", 1)[0]) for path in MIGRATIONS_DIR.iterdir()
+                   if path.suffix in (".sql", ".py") and path.name.split("_", 1)[0].isdigit()})
+
+
 def test_migrations_idempotent_and_seed_hashes(settings):
     import hashlib
     from app.config import ROOT_DIR
-    assert migrate(settings) == [1, 2]
+    assert migrate(settings) == _migration_versions()
     assert migrate(settings) == []
     with closing(connect(settings)) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == 2
+        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == len(_migration_versions())
         prompt = conn.execute("SELECT * FROM prompt_versions").fetchone()
         assert prompt["hash"] == hashlib.sha256((ROOT_DIR / "prompts/default.md").read_text(encoding="utf-8").encode()).hexdigest()
         assert prompt["base_version"] == hashlib.sha256((ROOT_DIR / "prompts/base_guardrails.md").read_text(encoding="utf-8").encode()).hexdigest()
@@ -96,18 +101,20 @@ def test_backup_restore_roundtrip(settings, create_user, fake_clock, tmp_path):
 def test_pending_migration_backup_and_failed_migration_rollback(settings, migrated_db, tmp_path):
     directory = tmp_path / "migrations"
     shutil.copytree(MIGRATIONS_DIR, directory, ignore=shutil.ignore_patterns("__pycache__"))
-    (directory / "003_extra.sql").write_text("CREATE TABLE extra(id TEXT PRIMARY KEY);", encoding="utf-8")
-    assert migrate(settings, migrations_dir=directory) == [3]
+    current = max(_migration_versions())
+    extra_version = current + 1
+    (directory / f"{extra_version:03d}_extra.sql").write_text("CREATE TABLE extra(id TEXT PRIMARY KEY);", encoding="utf-8")
+    assert migrate(settings, migrations_dir=directory) == [extra_version]
     snapshots = list((settings.DATA_DIR / "backups").glob("*.sqlite3"))
     assert len(snapshots) == 1
     with closing(sqlite3.connect(snapshots[0])) as old:
-        assert old.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == 2
-    (directory / "004_fail.sql").write_text("CREATE TABLE rolled_back(id TEXT); INSERT INTO missing VALUES(1);", encoding="utf-8")
+        assert old.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == current
+    (directory / f"{extra_version + 1:03d}_fail.sql").write_text("CREATE TABLE rolled_back(id TEXT); INSERT INTO missing VALUES(1);", encoding="utf-8")
     with pytest.raises(sqlite3.OperationalError):
         migrate(settings, migrations_dir=directory)
     with closing(connect(settings)) as conn:
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='rolled_back'").fetchone() is None
-        assert conn.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == 3
+        assert conn.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == extra_version
 
 
 def test_worker_lock_exclusive_and_released(tmp_path):
