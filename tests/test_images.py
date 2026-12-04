@@ -1,4 +1,4 @@
-﻿from io import BytesIO
+from io import BytesIO
 import hashlib
 
 import pytest
@@ -126,3 +126,89 @@ def test_static_webp_decodes_and_strips_metadata(settings):
     with read_processed(result, settings) as image:
         assert not image.getexif()
         assert image.size == (12, 8)
+
+
+def test_retention_preserves_thumbnails_history_active_work_and_recent_files(settings, db, create_user, fake_clock, tiny_png):
+    from dataclasses import asdict
+    from datetime import timedelta
+    from uuid import uuid4
+    from app.models import utcnow
+    from app.services.images import cleanup_retention, ensure_images_available
+
+    user = create_user()
+    now = utcnow(fake_clock)
+    def stored_product(updated_at):
+        product_id = str(uuid4())
+        db.execute("INSERT INTO products(id,owner_id,created_at,updated_at) VALUES(?,?,?,?)", (product_id, user["id"], now, updated_at))
+        image = attach_image(process_image(tiny_png, "history.png", settings=settings), product_id, settings=settings)
+        values = asdict(image)
+        values["product_id"] = product_id
+        db.execute("INSERT INTO product_images(" + ",".join(values) + ") VALUES(" + ",".join("?" for _ in values) + ")", tuple(values.values()))
+        return product_id, image
+
+    old_time = (fake_clock.now_utc() - timedelta(days=31)).isoformat(timespec="microseconds")
+    boundary = (fake_clock.now_utc() - timedelta(days=30)).isoformat(timespec="microseconds")
+    expired_id, expired = stored_product(old_time)
+    passed_active_id, passed_active = stored_product(old_time)
+    db_active_id, db_active = stored_product(old_time)
+    recent_id, recent = stored_product(now)
+    boundary_id, edge = stored_product(boundary)
+    job_id = str(uuid4())
+    db.execute("""INSERT INTO jobs(id,user_id,product_id,mode,state,idempotency_key,input_snapshot_json,created_at,updated_at)
+                  VALUES(?,?,?,'generate_all','queued',?,'{}',?,?)""", (job_id, user["id"], db_active_id, job_id, now, now))
+    db.execute("""INSERT INTO listing_revisions(id,product_id,revision_no,title,source,created_at)
+                  VALUES('history',?,1,'Retained listing','manual',?)""", (expired_id, now))
+    db.execute("UPDATE products SET current_revision_id='history' WHERE id=?", (expired_id,))
+    db.execute("""INSERT INTO api_attempts(id,user_id,mode,project_label,model,started_at,quota_date)
+                  VALUES('retention-attempt',?,'generate_all','test','gemini-3.1-flash-lite',?,'2026-01-01')""", (user["id"], now))
+    db.execute("INSERT INTO audit_logs(id,actor_id,action,created_at) VALUES('retention-audit',?,'retained',?)", (user["id"], now))
+    attempts_before = [tuple(r) for r in db.execute("SELECT * FROM api_attempts")]
+    audit_before = [tuple(r) for r in db.execute("SELECT * FROM audit_logs")]
+
+    exports_dir = settings.DATA_DIR / "exports"
+    exports_dir.mkdir()
+    export_files = []
+    for created_at in (old_time, now):
+        export_id = str(uuid4())
+        filename = export_id + ".csv"
+        (exports_dir / filename).write_bytes(b"history")
+        db.execute("INSERT INTO exports(id,user_id,format,filters_json,row_count,filename,created_at) VALUES(?,?,'csv','{}',1,?,?)", (export_id, user["id"], filename, created_at))
+        export_files.append(exports_dir / filename)
+
+    cleanup_retention(settings=settings, clock=fake_clock, retention_days=30, active_product_ids=[passed_active_id])
+    purged = dict(db.execute("SELECT * FROM product_images WHERE id=?", (expired.id,)).fetchone())
+    assert purged["purged_at"] == now
+    for key in ("stored_path", "processed_path"):
+        assert not (settings.DATA_DIR / getattr(expired, key)).exists()
+    assert (settings.DATA_DIR / expired.thumb_path).is_file()
+    with pytest.raises(ApiError) as error:
+        ensure_images_available([purged], settings=settings)
+    assert error.value.status_code == 422 and error.value.detail["code"] == "images_required"
+    assert db.execute("SELECT title FROM listing_revisions WHERE id='history'").fetchone()[0] == "Retained listing"
+    assert db.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 5
+    for image in (passed_active, db_active, recent, edge):
+        assert (settings.DATA_DIR / image.processed_path).is_file()
+        assert db.execute("SELECT purged_at FROM product_images WHERE id=?", (image.id,)).fetchone()[0] is None
+    assert not export_files[0].exists() and export_files[1].is_file()
+    assert db.execute("SELECT COUNT(*) FROM exports").fetchone()[0] == 2
+    assert [tuple(r) for r in db.execute("SELECT * FROM api_attempts")] == attempts_before
+    assert [tuple(r) for r in db.execute("SELECT * FROM audit_logs")] == audit_before
+
+    # Time is injected: a row exactly at the boundary becomes eligible later,
+    # while a second cleanup keeps an existing purge timestamp unchanged.
+    fake_clock.advance(1)
+    cleanup_retention(settings=settings, clock=fake_clock, retention_days=30, active_product_ids=[passed_active_id])
+    assert db.execute("SELECT purged_at FROM product_images WHERE id=?", (expired.id,)).fetchone()[0] == now
+    assert db.execute("SELECT purged_at FROM product_images WHERE id=?", (edge.id,)).fetchone()[0] == utcnow(fake_clock)
+    assert (settings.DATA_DIR / edge.thumb_path).is_file()
+
+
+def test_enqueue_guard_rejects_missing_processed_files(settings, tiny_png):
+    from dataclasses import asdict
+    from app.services.images import ensure_images_available
+    image = process_image(tiny_png, "x.png", settings=settings)
+    ensure_images_available([asdict(image)], settings=settings)
+    (settings.DATA_DIR / image.processed_path).unlink()
+    with pytest.raises(ApiError) as error:
+        ensure_images_available([asdict(image)], settings=settings)
+    assert error.value.status_code == 422 and error.value.detail["code"] == "images_required"

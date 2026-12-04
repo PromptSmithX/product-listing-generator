@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 from app.auth import ApiError
 from app.config import ROOT_DIR
 from app.schemas import ProfileConstraints

@@ -1,4 +1,4 @@
-﻿import json
+import json
 from uuid import uuid4
 
 import pytest
@@ -41,13 +41,32 @@ def test_upload_shape_list_image_and_profiles(staff_client, tiny_png, settings):
     assert list((settings.DATA_DIR / "images" / product["id"]).iterdir())
 
 
-def test_atomic_bad_upload_and_limit(staff_client, tiny_png, settings):
-    response = staff_client.post("/api/products", files=[("files", ("good.png", tiny_png)), ("files", ("bad.jpg", b"bad"))])
-    assert response.status_code == 422 and response.json()["error"]["code"] == "invalid_image"
-    assert staff_client.get("/api/products").json()["total"] == 0
-    assert not list((settings.DATA_DIR / "images").rglob("*.*"))
+def test_partial_upload_errors_order_and_limit(staff_client, tiny_png, settings):
+    response = staff_client.post("/api/products", files=[("files", ("first.png", tiny_png)), ("files", ("../../bad.jpg", b"bad")), ("files", ("last.png", tiny_png))])
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert set(result) == {"items", "errors"}
+    assert [p["display_name"] for p in result["items"]] == ["first.png", "last.png"]
+    assert len(result["errors"]) == 1
+    assert set(result["errors"][0]) == {"index", "filename", "code", "message"}
+    assert result["errors"][0]["index"] == 1
+    assert result["errors"][0]["filename"] == "bad.jpg"
+    assert result["errors"][0]["code"] == "invalid_image"
+    assert staff_client.get("/api/products").json()["total"] == 2
     settings.MAX_FILES_PER_UPLOAD = 1
     assert staff_client.post("/api/products", files=[("files", ("a.png", tiny_png)), ("files", ("b.png", tiny_png))]).status_code == 422
+
+
+def test_all_invalid_upload_reports_per_file_errors(staff_client, settings):
+    response = staff_client.post("/api/products", files=[("files", ("bad.png", b"bad")), ("files", ("folder/bad.jpg", b"bad"))])
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert set(error) == {"code", "message", "errors"}
+    assert error["code"] == "invalid_image"
+    assert [e["index"] for e in error["errors"]] == [0, 1]
+    assert [e["filename"] for e in error["errors"]] == ["bad.png", "bad.jpg"]
+    assert staff_client.get("/api/products").json()["total"] == 0
+    assert not list((settings.DATA_DIR / "images").rglob("*.*"))
 
 
 def test_ownership_every_product_image_mutation(staff_client, second_staff_client, tiny_png):
@@ -215,3 +234,87 @@ def test_sku_mapping_preserves_zeroes_and_rejects_bad_requests(staff_client, tin
         assert staff_client.post("/api/products", files={"files": ("a.png", tiny_png)}, data={"sku_map": invalid}).status_code == 422
     product = response.json()["items"][0]
     assert staff_client.patch(f'/api/products/{product["id"]}', json={"expected_updated_at": product["updated_at"], "unexpected": "x"}).status_code == 422
+
+
+def test_decode_releases_event_loop_and_sqlite_writer(staff_client, tiny_png, settings, monkeypatch):
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from app.db import connect, tx_immediate
+    from app.services import images
+
+    started = threading.Event()
+    release = threading.Event()
+    original = images.process_image
+
+    def controlled_decode(*args, **kwargs):
+        # A running event loop here means CPU work was executed by the async handler.
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        with closing(connect(settings)) as conn:
+            conn.execute("PRAGMA busy_timeout=100")
+            with tx_immediate(conn):
+                conn.execute("SELECT 1")
+        started.set()
+        assert release.wait(5), "HTTP event loop did not serve another request during image processing"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(images, "process_image", controlled_decode)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(staff_client.post, "/api/products", files={"files": ("one.png", tiny_png)})
+        try:
+            assert started.wait(3), "Image staging did not reach an unlocked worker thread"
+            assert staff_client.get("/api/profiles").status_code == 200
+            assert not pending.done()
+        finally:
+            release.set()
+        response = pending.result(timeout=5)
+    assert response.status_code == 201
+    assert response.json()["errors"] == []
+
+
+def test_upload_db_failure_rolls_back_and_cleans_files(staff_client, tiny_png, settings, db):
+    import sqlite3
+    db.execute("""CREATE TRIGGER fail_upload BEFORE INSERT ON products WHEN NEW.display_name='fail.png'
+                  BEGIN SELECT RAISE(ABORT,'test insert failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        staff_client.post("/api/products", files=[("files", ("good.png", tiny_png)), ("files", ("fail.png", tiny_png))])
+    assert db.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM product_images").fetchone()[0] == 0
+    assert not list((settings.DATA_DIR / "images").rglob("*.*"))
+
+
+def test_upload_bounded_reads(staff_client, tiny_png, settings, monkeypatch):
+    from starlette.datastructures import UploadFile
+    sizes = []
+    original = UploadFile.read
+    async def measured_read(self, size=-1):
+        sizes.append(size)
+        return await original(self, size)
+    monkeypatch.setattr(UploadFile, "read", measured_read)
+    settings.IMAGE_MAX_BYTES = len(tiny_png) + 5
+    response = staff_client.post("/api/products", files=[("files", ("too-large.png", b"x" * (settings.IMAGE_MAX_BYTES + 100))), ("files", ("valid.png", tiny_png))])
+    assert response.status_code == 201
+    assert len(response.json()["items"]) == 1 and response.json()["errors"][0]["index"] == 0
+    assert sizes == [settings.IMAGE_MAX_BYTES + 1] * 2
+
+
+def test_purged_full_returns_410_thumb_survives_and_refresh_is_blocked(staff_client, second_staff_client, tiny_png, settings, db, fake_clock, monkeypatch):
+    from datetime import timedelta
+    from app.services.images import cleanup_retention
+    product = save(staff_client, upload(staff_client, tiny_png))
+    old_time = (fake_clock.now_utc() - timedelta(days=31)).isoformat(timespec="microseconds")
+    db.execute("UPDATE products SET updated_at=? WHERE id=?", (old_time, product["id"]))
+    cleanup_retention(settings=settings, clock=fake_clock, retention_days=30, active_product_ids=[])
+    image = product["images"][0]
+    response = staff_client.get(image["full_url"])
+    assert response.status_code == 410 and response.json()["error"]["code"] == "image_purged"
+    assert staff_client.get(image["thumb_url"]).status_code == 200
+    assert second_staff_client.get(image["full_url"]).status_code == 404
+    assert staff_client.get(f'/api/products/{product["id"]}').json()["current_revision_id"] == product["current_revision_id"]
+    def unexpected_enqueue(**kwargs):
+        raise AssertionError("Purged images must be rejected before enqueue")
+    monkeypatch.setattr("app.routes.products.queue.enqueue_jobs", unexpected_enqueue)
+    response = staff_client.post(f'/api/products/{product["id"]}/refresh', json={"revision_id": product["current_revision_id"], "idempotency_key": "purged", "confirm_quota": True})
+    assert response.status_code == 422 and response.json()["error"]["code"] == "images_required"

@@ -1,4 +1,4 @@
-﻿"""Authenticated product, image, and revision endpoints."""
+"""Authenticated product, image, and revision endpoints."""
 import json
 import sqlite3
 from contextlib import closing
@@ -8,7 +8,8 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import Field, model_validator
 
 from app.auth import ApiError, require_user
@@ -176,6 +177,45 @@ def list_profiles(request: Request, user: dict = Depends(require_user)):
     return {"items": [{"id": r["id"], "version": r["version"], "name": r["name"], "language": r["language"], "constraints": json.loads(r["constraints_json"]), "prompt_version_id": r["prompt_version_id"], "active": bool(r["active"])} for r in rows]}
 
 
+def _stage_upload(raw: bytes, filename: str, *, settings) -> tuple[str, images.ProcessedImage]:
+    """CPU and filesystem work runs in a worker thread without a DB transaction."""
+    image = images.process_image(raw, filename, settings=settings)
+    try:
+        images.validate_inline_images([(images.safe_data_path(image.processed_path, settings=settings).read_bytes(), image.mime)])
+        product_id = str(uuid4())
+        image = images.attach_image(image, product_id, settings=settings)
+        return product_id, image
+    except BaseException:
+        images.remove_image_files(image, settings=settings)
+        raise
+
+
+def _discard_uploads(staged: list[tuple[str, images.ProcessedImage, str]], *, settings) -> None:
+    for _, image, _ in staged:
+        images.remove_image_files(image, settings=settings)
+
+
+def _save_uploads(staged: list[tuple[str, images.ProcessedImage, str]], *, settings, clock,
+                  user: dict[str, Any], facts: dict[str, Any], profile_id: str,
+                  language: str, product_type: str) -> list[dict[str, Any]]:
+    facts_json = json.dumps(facts, ensure_ascii=False, allow_nan=False)
+    now = utcnow(clock)
+    with closing(connect(settings)) as conn:
+        # Only SQL inserts are protected by this write lock; no image work or awaits.
+        with tx_immediate(conn):
+            profile = _profile(conn, profile_id)
+            for product_id, image, sku in staged:
+                conn.execute("""INSERT INTO products(id,owner_id,sku,display_name,facts_json,profile_id,profile_version,language,product_type,created_at,updated_at)
+                                VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                             (product_id, user["id"], sku, image.original_name, facts_json, profile_id,
+                              profile["version"], language, product_type, now, now))
+                fields = asdict(image)
+                fields.update(product_id=product_id, sort_order=0)
+                keys = list(fields)
+                conn.execute("INSERT INTO product_images(" + ",".join(keys) + ") VALUES(" + ",".join("?" for _ in keys) + ")", tuple(fields.values()))
+            return [serialize_product(conn, owned_product(conn, product_id, user)) for product_id, _, _ in staged]
+
+
 @router.post("/api/products", status_code=201)
 async def upload_products(request: Request, files: list[UploadFile] = File(...), profile_id: str = Form("general-en"),
                           language: str | None = Form(None), product_type: str = Form("Auto"),
@@ -191,32 +231,28 @@ async def upload_products(request: Request, files: list[UploadFile] = File(...),
         json.dumps(facts, allow_nan=False)
     except (ValueError, TypeError):
         raise ApiError(422, "validation_failed", "Facts and SKU mapping must be JSON objects; SKUs must be strings.") from None
-    staged: list[images.ProcessedImage] = []
+    staged: list[tuple[str, images.ProcessedImage, str]] = []
+    errors: list[dict[str, Any]] = []
     try:
-        with tx_immediate(settings=settings) as conn:
-            profile = _profile(conn, profile_id)
-            items = []
-            for upload in files:
+        for index, upload in enumerate(files):
+            filename = upload.filename or "image"
+            try:
                 raw = await upload.read(settings.IMAGE_MAX_BYTES + 1)
-                image = images.process_image(raw, upload.filename or "image", settings=settings)
-                staged.append(image)
-                images.validate_inline_images([(images.safe_data_path(image.processed_path, settings=settings).read_bytes(), image.mime)])
-                product_id = str(uuid4())
-                image = images.attach_image(image, product_id, settings=settings)
-                staged[-1] = image
-                now = utcnow(request.app.state.clock)
-                conn.execute("""INSERT INTO products(id,owner_id,sku,display_name,facts_json,profile_id,profile_version,language,product_type,created_at,updated_at)
-                                VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                             (product_id, user["id"], mapping.get(upload.filename or "", mapping.get(image.original_name, "")), image.original_name, json.dumps(facts, ensure_ascii=False), profile_id, profile["version"], language or settings.DEFAULT_LANGUAGE, product_type, now, now))
-                fields = asdict(image)
-                fields.update(product_id=product_id, sort_order=0)
-                keys = list(fields)
-                conn.execute("INSERT INTO product_images(" + ",".join(keys) + ") VALUES(" + ",".join("?" for _ in keys) + ")", tuple(fields.values()))
-                items.append(serialize_product(conn, owned_product(conn, product_id, user)))
-        return {"items": items}
+                product_id, image = await run_in_threadpool(_stage_upload, raw, filename, settings=settings)
+                staged.append((product_id, image, mapping.get(filename, mapping.get(image.original_name, ""))))
+            except ApiError as exc:
+                if exc.detail["code"] not in ("invalid_image", "image_limit"):
+                    raise
+                basename = filename.replace("\\", "/").rsplit("/", 1)[-1] or "image"
+                errors.append({"index": index, "filename": basename, "code": exc.detail["code"], "message": exc.detail["message"]})
+        if not staged:
+            return JSONResponse(status_code=422, content={"error": {"code": "invalid_image", "message": "No valid images were uploaded.", "errors": errors}})
+        items = await run_in_threadpool(_save_uploads, staged, settings=settings, clock=request.app.state.clock,
+                                        user=user, facts=facts, profile_id=profile_id,
+                                        language=language or settings.DEFAULT_LANGUAGE, product_type=product_type)
+        return {"items": items, "errors": errors}
     except BaseException:
-        for image in staged:
-            images.remove_image_files(image, settings=settings)
+        await run_in_threadpool(_discard_uploads, staged, settings=settings)
         raise
     finally:
         for upload in files:
@@ -270,6 +306,7 @@ def merge_products(body: MergeRequest, request: Request, user: dict = Depends(re
             all_images.extend(conn.execute("SELECT * FROM product_images WHERE product_id=? ORDER BY sort_order,id", (product["id"],)).fetchall())
         if len(all_images) > settings.MAX_IMAGES_PER_PRODUCT:
             raise ApiError(422, "image_limit", "Merged product would exceed the image limit.")
+        images.ensure_images_available(all_images, settings=settings)
         images.validate_inline_images([(images.safe_data_path(image["processed_path"], settings=settings).read_bytes(), image["mime"]) for image in all_images])
         for index, image in enumerate(all_images):
             conn.execute("UPDATE product_images SET product_id=?,sort_order=? WHERE id=?", (first["id"], index, image["id"]))
@@ -372,6 +409,7 @@ def refresh_product(product_id: str, body: RefreshRequest, request: Request, use
         revision = conn.execute("SELECT title FROM listing_revisions WHERE id=?", (product["current_revision_id"],)).fetchone()
         if product["current_revision_id"] != body.revision_id or revision is None or not revision["title"].strip():
             raise ApiError(409, "stale_revision", "Refresh requires the exact current title.")
+        images.ensure_images_available(conn.execute("SELECT * FROM product_images WHERE product_id=?", (product_id,)).fetchall(), settings=request.app.state.settings)
     if not body.confirm_quota:
         raise ApiError(422, "validation_failed", "Confirm quota use before refresh.")
     jobs = queue.enqueue_jobs(product_ids=[product_id], user=user, mode="refresh_from_title", idempotency_key=body.idempotency_key, settings=request.app.state.settings, clock=request.app.state.clock)
@@ -403,6 +441,8 @@ def get_image(product_id: str, image_id: str, kind: str, request: Request, user:
         raise ApiError(404, "image_not_found", "Image not found.")
     settings = request.app.state.settings
     image = images.get_owned_image(product_id, image_id, user=user, settings=settings)
+    if kind == "full" and image["purged_at"] is not None:
+        raise ApiError(410, "image_purged", "Full image was removed by the retention policy.")
     path = images.safe_data_path(image["thumb_path" if kind == "thumb" else "processed_path"], settings=settings)
     if not path.is_file():
         raise ApiError(404, "image_not_found", "Image not found.")

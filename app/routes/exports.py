@@ -1,4 +1,4 @@
-﻿"""Export preview, history and authenticated downloads; no provider calls."""
+"""Export preview, history and authenticated downloads; no provider calls."""
 from contextlib import closing
 from typing import Literal
 

@@ -1,4 +1,4 @@
-﻿"""Local, deterministic normalization and marketplace validation."""
+"""Local, deterministic normalization and marketplace validation."""
 import re
 import unicodedata
 from dataclasses import dataclass

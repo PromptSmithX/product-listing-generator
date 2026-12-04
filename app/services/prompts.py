@@ -1,4 +1,4 @@
-﻿"""Literal template substitution; user data never becomes system instructions."""
+"""Literal template substitution; user data never becomes system instructions."""
 import hashlib
 import json
 import re

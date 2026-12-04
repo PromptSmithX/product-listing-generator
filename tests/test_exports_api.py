@@ -1,4 +1,4 @@
-﻿import json
+import json
 
 from app.services.export import COLUMNS
 

@@ -434,7 +434,7 @@ cookie/CSRF in localStorage. JS keeps CSRF in memory and refetches /me on reload
 | Method/path | Request | Success response |
 | --- | --- | --- |
 | GET /api/profiles | none | `{"items":[Profile]}` active profiles, safe for staff |
-| POST /api/products | multipart described below | 201 `{"items":[Product]}` |
+| POST /api/products | multipart described below | 201 `{"items":[Product],"errors":[UploadError]}` |
 | GET /api/products | pagination + optional `q`, `approval_state`, `job_state`, `owner_id` (admin only) | 200 Product list envelope |
 | GET /api/products/{id} | none | 200 Product |
 | PATCH /api/products/{id} | JSON described below | 200 Product |
@@ -455,9 +455,18 @@ fields `profile_id` (general-en), `language` (DEFAULT_LANGUAGE), `product_type`
 (Auto), `verified_facts` (JSON object string, default `{}`), `sku_map` (JSON object
 of exact filename to SKU strings, default `{}`). The server resolves the active
 profile version. Each file becomes one independent Product with one image; no
-automatic name grouping. Batch is atomic for DB rows (clean staged files on
-failure), rejects any invalid image with 422 `invalid_image`; response item order
-matches file order. Never trust MIME/extension. Original file names are basename
+automatic name grouping. Bulk upload allows partial success: decode/stage each file
+in a threadpool outside any DB transaction, then insert successful products in one
+short write transaction. Return 201 `{"items":[Product],"errors":[UploadError]}`;
+items preserve the order of successful input files and errors preserve input order.
+An UploadError is exactly `{"index":0,"filename":"bad.png","code":"invalid_image","message":"Safe explanation"}`,
+where index is zero-based and filename is a display-only basename. An empty errors
+array is present on complete success. When no file succeeds, return 422
+`{"error":{"code":"invalid_image","message":"No valid images were uploaded.","errors":[UploadError]}}`;
+this batch error is the sole exception to the ordinary two-key error object.
+Invalid shared form fields/file-count limits still use ordinary error responses.
+A DB failure rolls back all successful rows and cleans their staged files.
+Never trust MIME/extension. Original file names are basename
 display data only, SKU strings preserve leading zeroes. Folder selection supplies
 basename through browser; never create directory paths from uploaded names.
 
@@ -746,3 +755,24 @@ reason is optional, nullable, maximum 500 characters. Ownership/admin rules appl
 A non-current revision returns 409 `revision_not_current`. Set the current
 revision's approval_state to rejected from draft/needs_review/approved, audit
 `listing.reject`, and return `{"product":Product,"revision":Revision}` (200).
+
+
+### Image retention integration
+
+`images.cleanup_retention(*, settings, clock, retention_days: int, active_product_ids: list[str]) -> None`
+is the worker's daily cleanup hook. Migration 003 adds nullable
+`product_images.purged_at` (canonical UTC). Old products (`updated_at` strictly
+before now minus retention_days) lose original/processed bytes, while thumbnails,
+products, revisions, jobs, export records, quota attempts and audit records remain.
+Both supplied active IDs and current persisted active jobs are excluded. Cleanup
+marks rows under a short write transaction before deleting files and retries
+previously marked files on later runs. Export files with old exports.created_at
+are deleted; their ordinary download URL then returns 404.
+
+`images.ensure_images_available(image_rows, *, settings) -> None` is the public
+queue enqueue guard: any purged row or missing processed file raises
+`ApiError(422,"images_required",...)`. It accepts SQLite rows or dicts and does
+not replace the queue's existing empty-images/evidence rules. T2/T5 calls it in
+`queue._snapshot` before cache lookup/job insertion, including evidence-based
+refreshes. Full-image requests check ownership first, then return 410
+`image_purged` for marked images; thumbnail requests remain usable.

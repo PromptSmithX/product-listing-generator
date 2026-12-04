@@ -1,19 +1,23 @@
-﻿"""Strict static-image decoding and safe private storage."""
+"""Strict static-image decoding and safe private storage."""
 import hashlib
 import shutil
+import sqlite3
 import warnings
 from contextlib import closing
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from app.auth import ApiError
+from app.clock import Clock
 from app.config import Settings
-from app.db import connect
+from app.db import connect, tx_immediate
+from app.models import ACTIVE_JOB_STATES, utcnow
 
 INLINE_RAW_LIMIT = 12 * 1024 * 1024
 
@@ -168,3 +172,41 @@ def get_owned_image(product_id: str, image_id: str, *, user: dict[str, Any], set
     if row is None or (user["role"] != "admin" and row["owner_id"] != user["id"]):
         raise ApiError(404, "image_not_found", "Image not found.")
     return dict(row)
+
+
+def ensure_images_available(image_rows: Sequence[Mapping[str, Any] | sqlite3.Row], *, settings: Settings) -> None:
+    """Enqueue guard; an empty list remains subject to the caller's evidence rules."""
+    for row in image_rows:
+        image = dict(row)
+        if image.get("purged_at") is not None or not safe_data_path(image["processed_path"], settings=settings).is_file():
+            raise ApiError(422, "images_required", "Product images were purged or are unavailable; upload images before generating.")
+
+
+def cleanup_retention(*, settings: Settings, clock: Clock, retention_days: int,
+                      active_product_ids: list[str]) -> None:
+    """Purge old image payloads/export files, preserving thumbnails and all history."""
+    if retention_days < 0:
+        raise ValueError("Retention days must be nonnegative")
+    cutoff = (clock.now_utc() - timedelta(days=retention_days)).isoformat(timespec="microseconds")
+    timestamp = utcnow(clock)
+    excluded = set(active_product_ids)
+    with tx_immediate(settings=settings) as conn:
+        # Recheck persisted jobs under the same lock used by enqueue, including
+        # work queued after the worker collected active_product_ids.
+        rows = conn.execute("""SELECT i.* FROM product_images i JOIN products p ON p.id=i.product_id
+                               WHERE p.updated_at<? AND NOT EXISTS
+                               (SELECT 1 FROM jobs j WHERE j.product_id=p.id AND j.state IN (?,?,?,?))""",
+                            (cutoff, *ACTIVE_JOB_STATES)).fetchall()
+        candidates = [dict(row) for row in rows if row["product_id"] not in excluded]
+        conn.executemany("UPDATE product_images SET purged_at=COALESCE(purged_at,?) WHERE id=?",
+                         [(timestamp, image["id"]) for image in candidates])
+    # Mark first, release the write lock, then remove bytes. New enqueue attempts
+    # fail the guard; a failed deletion is retried on the next cleanup run.
+    for image in candidates:
+        for key in ("stored_path", "processed_path"):
+            safe_data_path(image[key], settings=settings).unlink(missing_ok=True)
+    with closing(connect(settings)) as conn:
+        exports = conn.execute("SELECT id,filename,format FROM exports WHERE created_at<?", (cutoff,)).fetchall()
+    for export in exports:
+        if export["filename"] == f'{export["id"]}.{export["format"]}':
+            safe_data_path("exports/" + export["filename"], settings=settings).unlink(missing_ok=True)

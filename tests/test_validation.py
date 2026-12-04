@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 from app.schemas import Evidence, Metadata, ProfileConstraints, RefreshMetadata
 from app.services.validation import normalize_text, validate_metadata
 

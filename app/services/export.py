@@ -1,4 +1,4 @@
-﻿"""Approved-current listing selection and safe portable exports."""
+"""Approved-current listing selection and safe portable exports."""
 import csv
 import json
 from contextlib import closing
