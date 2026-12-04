@@ -221,7 +221,7 @@ async def upload_products(request: Request, files: list[UploadFile] = File(...),
                           language: str | None = Form(None), product_type: str = Form("Auto"),
                           verified_facts: str = Form("{}"), sku_map: str = Form("{}"), user: dict = Depends(require_user)):
     settings = request.app.state.settings
-    if not 1 <= len(files) <= settings.MAX_FILES_PER_UPLOAD:
+    if not 1 <= len(files) <= settings.upload_request_files:
         raise ApiError(422, "image_limit", "Upload file count exceeds the allowed limit.")
     try:
         facts = json.loads(verified_facts)

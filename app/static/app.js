@@ -219,6 +219,12 @@ async function upload(files) {
   if (state.uploading) { tell('Đang tải ảnh. Chờ lô hiện tại hoàn tất.', true); return; }
   const images = Array.from(files).filter((file) => file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(file.name));
   if (!images.length) { tell('Chọn ít nhất một file ảnh.', true); return; }
+  const maxFiles = Math.max(1, Number(document.body.dataset.maxFilesPerUpload) || 100);
+  if (images.length > maxFiles) {
+    tell(`Chọn tối đa ${maxFiles} ảnh mỗi lô. Chia lựa chọn thành các lô nhỏ hơn.`, true);
+    $('image-input').value = ''; $('folder-input').value = '';
+    return;
+  }
   const facts = JSON.parse($('verified-facts').value);
   state.uploading = true;
   $('upload-errors').replaceChildren(); $('upload-errors').hidden = true;
@@ -230,7 +236,7 @@ async function upload(files) {
   }
   try {
     // Bounded batches use server upload limits. Uploaded products never auto-generate.
-    const batchSize = Math.min(20, Math.max(1, Number(document.body.dataset.maxFilesPerUpload) || 20));
+    const batchSize = Math.min(maxFiles, Math.max(1, Number(document.body.dataset.uploadRequestFiles) || 20));
     for (let start = 0; start < images.length; start += batchSize) {
       const chunk = images.slice(start, start + batchSize);
       const form = new FormData(); chunk.forEach((file) => form.append('files', file, file.name));

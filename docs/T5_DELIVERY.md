@@ -7,9 +7,9 @@ Implemented and verified on Windows with Python 3.14, without live Gemini calls.
 ` .venv\Scripts\python.exe -m pytest -q ` exited **0**:
 
 ```text
-........................................................................ [ 95%]
-.............                                                            [100%]
-300 passed, 1 skipped in 66.01s (0:01:06)
+........................... [ 93%]
+...................                                                      [100%]
+306 passed, 1 skipped in 65.69s (0:01:05)
 ```
 
 The skipped test is the explicit opt-in live Gemini smoke. `tests/test_e2e.py`
@@ -19,7 +19,16 @@ ownership/admin visibility, formula-safe approved-only exports, immutable queued
 prompt/profile versions, approved cache reuse, purged-image rejection including
 evidence refresh, 100 uploaded products with rolling RPM and five-second spacing,
 restart interruption with persistent quota, actual Worker client rotation and
-CLI database/image/export backup/restore.
+CLI database/image/export backup/restore. Upload compatibility tests accept the
+spec's MAX_FILES_PER_UPLOAD=100, reject 101/0, and check the separate effective
+request chunk and body cap for batch limits 1, 19, 20 and 100. The HTTP test rejects
+21 files in one request even though the selected-batch limit is 100, and checks
+both non-secret limits exposed to the UI.
+
+The actual JavaScript upload function also passed a Node runtime harness: 100
+selected images produce five 20-file requests, 101 are rejected before any
+request, and a batch limit of 19 accepts 19 in one chunk and rejects 20. Local
+evidence is `.pytest_cache/t5-artifacts/upload-ui.json`.
 
 ` .venv\Scripts\python.exe scripts\mock_server_smoke.py ` exited **0**. It
 started Uvicorn on `127.0.0.1:62531` with a temporary DATA_DIR and GEMINI_MOCK=1,
@@ -62,8 +71,11 @@ artifacts. Existing frontend security tests verify safe DOM use and CSP rules.
    snapshots. It now uses the shared safe Job serializer.
 4. Documented WORKER_CONCURRENCY=1 from dotenv was rejected by Literal[int]. It
    now converts the exact string "1" while preserving the concurrency limit.
-5. Upload body cap was approximately 1 GiB. Server file count is now 1–20, default
-   body cap 201 MiB, and UI batching respects a lower configured file count.
+5. Upload body cap was approximately 1 GiB. MAX_FILES_PER_UPLOAD keeps the spec
+   default 100 (allowed 1–100), limiting the selected UI batch; the UI rejects
+   selections above it. A separate fixed UPLOAD_REQUEST_FILES=20 caps HTTP chunks,
+   reduced automatically for a smaller configured batch. Server file count and
+   body cap use that effective chunk, so the default body cap stays 201 MiB.
 6. Database-only CLI backups lost private image storage. CLI now uses checked
    offline bundles containing DB, images and exports, with worker-lock exclusion,
    staged restore/rollback and matching-mode validation. Windows staged copies

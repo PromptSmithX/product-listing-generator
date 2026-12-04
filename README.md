@@ -68,12 +68,13 @@ Mọi khóa cấu hình trong [.env.example](.env.example); biến môi trườn
 | IMAGE_MAX_BYTES | 10485760 | Tối đa 10 MiB/file nguồn |
 | IMAGE_MAX_PIXELS | 40000000 | Giới hạn pixel trước decode |
 | MAX_IMAGES_PER_PRODUCT | 4 | Tối đa ảnh cho một sản phẩm |
-| MAX_FILES_PER_UPLOAD | 20 | 1–20 file/request; UI tự chia lô theo cấu hình |
+| MAX_FILES_PER_UPLOAD | 100 | 1–100 ảnh/lô chọn trong UI; từ chối lựa chọn vượt giới hạn |
+| UPLOAD_REQUEST_FILES (hằng số, không phải khóa `.env`) | 20 | Số file/request = min(20, MAX_FILES_PER_UPLOAD); server kiểm tra và UI chia request theo số này |
 | DEFAULT_LANGUAGE | en-US | Ngôn ngữ metadata mặc định |
 | GEMINI_MOCK | 0 | 1 để thử offline |
 | DATA_DIR | ./data | DB, ảnh, exports, worker.lock, backups |
 
-Body cap toàn request là `IMAGE_MAX_BYTES × MAX_FILES_PER_UPLOAD + 1 MiB`, mặc định **201 MiB**, áp dụng cả khi không có Content-Length. Ảnh PNG/JPEG/WEBP tĩnh mới được nhận; loại animation, ảnh lỗi và ảnh quá lớn. Ảnh được re-encode, bỏ metadata, tạo thumbnail; tổng ảnh xử lý inline ≤12 MiB/product. Có thể hạ giới hạn file/byte để giảm RAM và dung lượng; chọn 100 ảnh trong UI sẽ thành ít nhất 5 HTTP uploads.
+Body cap toàn request là `IMAGE_MAX_BYTES × min(UPLOAD_REQUEST_FILES, MAX_FILES_PER_UPLOAD) + 1 MiB`, mặc định **201 MiB**, áp dụng cả khi không có Content-Length. `MAX_FILES_PER_UPLOAD=100` tương thích cấu hình spec: UI cho chọn tối đa 100 ảnh/lô, báo lỗi trước khi upload nếu vượt giới hạn, rồi chia thành 5 HTTP requests tối đa 20 ảnh/request. Server từ chối request vượt chunk dù vẫn dưới 100 file. Nếu hạ giới hạn lô xuống dưới 20, chunk và body cap tự giảm theo. Ảnh PNG/JPEG/WEBP tĩnh mới được nhận; loại animation, ảnh lỗi và ảnh quá lớn. Ảnh được re-encode, bỏ metadata, tạo thumbnail; tổng ảnh xử lý inline ≤12 MiB/product.
 
 Admin có thể thay APP_RPM/RPD, TPM, cap/người/ngày, retention và auto-resume; runtime settings được lưu DB và limiter áp dụng ngay, không cần khởi động lại. Runtime APP_RPM/RPD/TPM ưu tiên giá trị `.env` cho đến khi admin sửa lại. Settings khác cần restart.
 
@@ -140,11 +141,11 @@ Live smoke **tùy chọn**, chưa chạy trong delivery: đặt `RUN_LIVE_GEMINI
 | --- | --- |
 | Không tìm thấy Python | Cài Python ≥3.12 kèm launcher/venv; kiểm tra `py -3.14 --version` hoặc `python3 --version` |
 | Script dừng sau tạo `.env` | Sửa cấu hình rồi chạy lại; đây là bước cài lần đầu |
-| Invalid configuration / startup stopped | Kiểm tra secret không trống, quota APP ≤ PROVIDER, concurrency 1 và giới hạn upload ≤20; không gửi `.env` cho người khác |
+| Invalid configuration / startup stopped | Kiểm tra secret không trống, quota APP ≤ PROVIDER, concurrency 1 và MAX_FILES_PER_UPLOAD trong 1–100; không gửi `.env` cho người khác |
 | Không có admin / quên mật khẩu | Dùng create-admin/reset-password tương tác trong đúng chế độ DB |
 | 401/403 | Đăng nhập lại/kiểm tra role; session 12h hoặc tài khoản bị khóa |
 | 409 khi sửa/duyệt | Reload revision mới nhất; xử lý stale/active job trước |
-| 413 / 422 ảnh | Chia lô ≤20, giảm kích thước, dùng PNG/JPEG/WEBP tĩnh; upload lại nếu đã purge |
+| 413 / 422 ảnh | UI chọn ≤MAX_FILES_PER_UPLOAD ảnh/lô và tự chia request ≤20 (hoặc giới hạn lô thấp hơn); giảm kích thước, dùng PNG/JPEG/WEBP tĩnh; upload lại nếu đã purge |
 | Queue không chạy | Kiểm tra pause/circuit/backoff/quota, key/model, worker_running, instance khác giữ worker.lock; không xóa lock file khi server đang chạy |
 | Interrupted sau restart | Kiểm tra có kết quả mới chưa, chỉ retry khi chấp nhận khả năng tốn thêm quota |
 | 429/remaining khác AI Studio | Chờ reset/backoff, kiểm tra quota project thật, cập nhật external-used adjustment; không đổi key để né limiter |

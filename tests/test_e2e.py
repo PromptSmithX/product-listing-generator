@@ -260,7 +260,11 @@ def test_cli_backup_restore_database_and_images(staff_client, settings, fake_clo
 
 
 def test_upload_cap_and_server_file_count(staff_client, settings, tiny_png):
-    assert settings.MAX_FILES_PER_UPLOAD == 20
+    assert settings.MAX_FILES_PER_UPLOAD == 100
+    assert settings.upload_request_files == 20
+    page = staff_client.get("/")
+    assert 'data-max-files-per-upload="100"' in page.text
+    assert 'data-upload-request-files="20"' in page.text
     assert settings.upload_max_bytes == settings.IMAGE_MAX_BYTES * 20 + 1024 * 1024
     response = staff_client.post("/api/products", content=b"small", headers={"Content-Length": str(settings.upload_max_bytes + 1)})
     assert response.status_code == 413

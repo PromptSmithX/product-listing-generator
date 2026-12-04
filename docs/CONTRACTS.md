@@ -37,9 +37,15 @@ the cache for tests/CLI. App instances retain their explicit settings.
 `Settings(_cookie_secure=True, ...)` can force Secure cookies behind a trusted
 HTTPS deployment without adding an environment key; otherwise request HTTPS
 sets Secure. Do not trust arbitrary forwarded-proto headers. Whole request body
-cap = IMAGE_MAX_BYTES * MAX_FILES_PER_UPLOAD + 1 MiB. MAX_FILES_PER_UPLOAD defaults
-to 20 and validates 1..20, so the default body cap is 201 MiB (previously ~1 GiB).
-UI batches respect the server value rendered as a body data attribute. Image limits still apply
+cap = IMAGE_MAX_BYTES * settings.upload_request_files + 1 MiB. MAX_FILES_PER_UPLOAD
+defaults to 100 and validates 1..100; it limits a selected batch in the UI, which
+rejects larger image selections before sending any uploads. The separate fixed
+app.config.UPLOAD_REQUEST_FILES constant is 20; settings.upload_request_files is
+min(UPLOAD_REQUEST_FILES, MAX_FILES_PER_UPLOAD), always <= the batch limit. The
+server enforces this effective chunk per HTTP upload request, and the default body
+cap stays 201 MiB (previously ~1 GiB). Page config exposes both non-secret limits as
+data-max-files-per-upload and data-upload-request-files body attributes; the UI
+uses the latter for chunking. The constant is not an extra environment key. Image limits still apply
 individually in T3, and combined inline images have a separate 12 MiB cap.
 
 `Clock` protocol: `now_utc() -> datetime`, `monotonic() -> float`,
@@ -463,7 +469,9 @@ session/ownership and Cache-Control: private; full serves processed preview,
 never arbitrary filenames from a URL. Use FileResponse only after resolving
 inside DATA_DIR and comparing image.product_id to product.id.
 
-Upload: repeated `files` parts; required 1..MAX_FILES_PER_UPLOAD. Optional form
+Upload: repeated `files` parts; required 1..settings.upload_request_files per HTTP
+request (min(20, MAX_FILES_PER_UPLOAD)). The UI selected batch can contain up to
+MAX_FILES_PER_UPLOAD images (default 100), divided into these requests. Optional form
 fields `profile_id` (general-en), `language` (DEFAULT_LANGUAGE), `product_type`
 (Auto), `verified_facts` (JSON object string, default `{}`), `sku_map` (JSON object
 of exact filename to SKU strings, default `{}`). The server resolves the active

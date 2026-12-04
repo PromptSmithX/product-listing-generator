@@ -16,7 +16,8 @@ def page_context(request: Request, user: dict[str, Any] | None) -> dict[str, Any
     settings = request.app.state.settings
     return {"user": user, "model": settings.GEMINI_MODEL, "mock": settings.GEMINI_MOCK,
             "app_rpm": settings.APP_RPM, "app_rpd": settings.APP_RPD,
-            "max_files_per_upload": settings.MAX_FILES_PER_UPLOAD}
+            "max_files_per_upload": settings.MAX_FILES_PER_UPLOAD,
+            "upload_request_files": settings.upload_request_files}
 
 
 @router.get("/login", include_in_schema=False)
