@@ -381,6 +381,29 @@ def test_local_client_bug_fails_after_one_reservation(engine, error):
     assert len(client.calls) == 1 and engine.scalar("SELECT COUNT(*) FROM api_attempts") == 1
 
 
+def test_provider_detail_reaches_job_without_credentials_or_log_message(engine, caplog):
+    from google.genai import errors
+
+    key = "AIza" + "aB_123-" * 5
+    provider_error = errors.APIError(400, {"error": {"status": "INVALID_ARGUMENT", "message": f"Unknown schema field additionalProperties key={key}"}})
+    job = engine.enqueue(engine.make_product())
+    assert engine.worker(FakeGeminiClient([provider_error])).run_once()
+    row = engine.row("jobs", job["id"])
+    assert row["state"] == "failed" and row["error_code"] == "bad_request"
+    assert row["error_message"].startswith("Google từ chối request: 400 INVALID_ARGUMENT:")
+    assert "Unknown schema field additionalProperties" in row["error_message"]
+    assert "[REDACTED]" in row["error_message"] and key not in row["error_message"]
+    assert len(row["error_message"]) <= 400
+    assert key not in caplog.text and "Unknown schema field" not in caplog.text
+    assert queue.serialize_job(row)["error_message"] == row["error_message"]
+
+
+def test_long_diagnostic_is_bounded_in_job(engine):
+    job = engine.enqueue(engine.make_product())
+    assert engine.worker(FakeGeminiClient([GeminiError("bad_request", detail="x" * 1000)])).run_once()
+    assert len(engine.row("jobs", job["id"])["error_message"]) == 400
+
+
 def test_loop_recovers_expired_lease_after_error_finalization_bug(engine, monkeypatch, caplog):
     job = engine.enqueue(engine.make_product())
     client = FakeGeminiClient([GeminiError("server")])

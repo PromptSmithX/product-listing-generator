@@ -1,5 +1,6 @@
 """Shared Windows/POSIX startup preparation; no shell evaluation of dotenv values."""
 import argparse
+import getpass
 import os
 import re
 import secrets
@@ -18,7 +19,7 @@ from pydantic import ValidationError
 from app.cli import main as cli
 from app.config import Settings
 from app.db import connect
-from app.routes.admin import restrict_key_file
+from app.routes.admin import atomic_env_setting, restrict_key_file
 
 
 def address(settings: Settings) -> tuple[str, int]:
@@ -32,31 +33,29 @@ def prepare() -> int:
     if not path.exists():
         shutil.copyfile(".env.example", path)
         restrict_key_file(path)
-        print("Created .env. Edit GEMINI_API_KEY (or GEMINI_MOCK=1), host and quotas, then run the launcher again.")
-        return 2
+        print("Đã tạo .env từ cấu hình mẫu. Kiểm tra host và quota trong file này.")
     values = dotenv_values(path)
     if not (os.environ.get("APP_SECRET_KEY") or values.get("APP_SECRET_KEY") or "").strip():
-        # Replace only the empty setting and never print its generated value.
-        text = path.read_text(encoding="utf-8")
-        replacement = "APP_SECRET_KEY=" + secrets.token_urlsafe(48)
-        updated, count = re.subn(r"(?m)^[ \t]*(?:export[ \t]+)?APP_SECRET_KEY[ \t]*=.*$", replacement, text)
-        if not count:
-            updated = text.rstrip("\n") + "\n" + replacement + "\n"
-        temporary = path.with_name(".env-startup.tmp")
-        try:
-            temporary.touch(exist_ok=False)
-            restrict_key_file(temporary)
-            temporary.write_text(updated, encoding="utf-8", newline="\n")
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-        print("Generated APP_SECRET_KEY in .env. Keep this file private.")
+        atomic_env_setting(path, "APP_SECRET_KEY", secrets.token_urlsafe(48))
+        print("Đã tạo APP_SECRET_KEY trong .env. Giữ file này riêng tư.")
     settings = Settings()
     address(settings)
+    if not settings.GEMINI_MOCK and not settings.GEMINI_API_KEY.get_secret_value().strip() and sys.stdin.isatty():
+        # getpass must never fall back to an echoed console read.
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass("Dán GEMINI_API_KEY rồi Enter (gõ M để chạy chế độ MOCK thử nghiệm):").strip()
+        if value.upper() == "M":
+            atomic_env_setting(path, "GEMINI_MOCK", "1")
+            settings = Settings(GEMINI_MOCK=True)
+        elif value:
+            atomic_env_setting(path, "GEMINI_API_KEY", value)
+            settings = Settings(GEMINI_API_KEY=value)
     if settings.GEMINI_MOCK:
-        print("MOCK MODE: offline Gemini, separate mock.sqlite3 database.")
+        print("MOCK MODE: Gemini thử nghiệm offline, dùng database mock.sqlite3 riêng.")
     elif not settings.GEMINI_API_KEY.get_secret_value().strip():
-        print("Set GEMINI_API_KEY in .env, or select GEMINI_MOCK=1 for offline use.")
+        print("Chưa có GEMINI_API_KEY. Điền key trong .env hoặc chọn GEMINI_MOCK=1 để thử offline.")
         return 2
     return 0
 
@@ -65,7 +64,7 @@ def ensure_admin(settings: Settings) -> int:
     with closing(connect(settings)) as conn:
         exists = conn.execute("SELECT 1 FROM users WHERE role='admin' AND active=1").fetchone()
     if not exists:
-        print("No active administrator. Run python -m app.cli create-admin; starting it now (interactive).", flush=True)
+        print("Chưa có quản trị viên hoạt động. Đang mở bước tạo tài khoản admin (tương tác).", flush=True)
         return cli(["create-admin"])
     return 0
 
@@ -94,8 +93,8 @@ def main() -> int:
                 except OSError:
                     time.sleep(0.5)
         return 0
-    except (ValidationError, ValueError, OSError, EOFError, sqlite3.Error) as exc:
-        print(f"Startup stopped ({type(exc).__name__}). Check .env, local permissions and administrator input.", file=sys.stderr)
+    except (ValidationError, ValueError, OSError, EOFError, sqlite3.Error, getpass.GetPassWarning) as exc:
+        print(f"Khởi động dừng ({type(exc).__name__}). Kiểm tra .env, quyền ghi file và thông tin admin.", file=sys.stderr)
         return 1
 
 

@@ -14,15 +14,17 @@ flowchart LR
     Worker --> DB
 ```
 
-## Yêu cầu và chạy trên Windows
+## Chạy lần đầu trên Windows
 
 Python **3.12 trở lên** (launcher tìm 3.14 → 3.13 → 3.12), Windows hoặc Linux/macOS, trình duyệt hiện đại. Lần cài cần Internet để tải `requirements.txt`; chế độ mock sau khi cài không gọi Gemini. Máy chủ cần quyền ghi thư mục dự án và DATA_DIR.
 
 1. Cài Python từ python.org, bao gồm Windows Python launcher (`py`). Giải nén/clone dự án vào thư mục riêng.
-2. Chạy `start.bat` từ bất kỳ thư mục hiện tại nào. Script tạo `.venv`, cài dependencies, chép `.env.example` sang `.env` rồi dừng lần đầu.
-3. Sửa `.env`: nhập `GEMINI_API_KEY` hoặc chọn `GEMINI_MOCK=1` để thử offline; xác nhận quota của project. Giữ `APP_HOST=127.0.0.1` khi chỉ dùng trên máy.
-4. Chạy lại `start.bat`: tự tạo `APP_SECRET_KEY` nếu trống, chạy `python -m app.cli migrate`, sao lưu DB trước migration đang chờ trên DB có dữ liệu. Nếu chưa có admin hoạt động, script hướng dẫn và chạy tương tác `python -m app.cli create-admin`.
+2. Nhấp đúp `start.bat` hoặc chạy từ bất kỳ thư mục hiện tại nào. Script tạo `.venv`, cài dependencies, chép `.env.example` sang `.env` và tiếp tục thiết lập ngay lần đầu. Những lần sau chỉ cài dependencies khi SHA-256 của `requirements.txt` khác dấu lưu trong `.venv/.requirements.sha256`.
+3. Khi chưa có key và đang chạy thật, cửa sổ hỏi: `Dán GEMINI_API_KEY rồi Enter (gõ M để chạy chế độ MOCK thử nghiệm):`. Key không hiện khi nhập và được lưu vào `.env` bằng thay thế file nguyên tử với quyền truy cập hạn chế; gõ `M` lưu `GEMINI_MOCK=1`. Có thể tự sửa `.env` trước khi chạy; xác nhận quota của project và giữ `APP_HOST=127.0.0.1` khi chỉ dùng trên máy. Chạy không tương tác cần cấu hình key hoặc mock sẵn trong `.env`.
+4. Script tự tạo `APP_SECRET_KEY` nếu trống, chạy `python -m app.cli migrate`, sao lưu DB trước migration đang chờ trên DB có dữ liệu. Nếu chưa có admin hoạt động, script hướng dẫn và chạy tương tác `python -m app.cli create-admin`.
 5. Nhập username và mật khẩu hai lần (ít nhất 10 ký tự, không hiện khi nhập). Server chạy **1 process, không reload**, trình duyệt tự mở tại `http://127.0.0.1:8765`. Dùng Ctrl+C để dừng và chờ worker kết thúc.
+
+Cửa sổ Windows hiển thị lý do và chờ nhấn phím khi khởi động thất bại; sau khi máy chủ dừng cũng chờ nhấn phím để bạn đọc thông báo.
 
 Không có mật khẩu mặc định. Tạo admin thủ công hoặc đặt lại mật khẩu:
 
@@ -38,10 +40,10 @@ Không có mật khẩu mặc định. Tạo admin thủ công hoặc đặt l�
 ```bash
 chmod +x start.sh
 ./start.sh
-# Lần đầu sửa .env rồi chạy lại ./start.sh
+# Lần đầu dán API key hoặc gõ M tại lời nhắc
 ```
 
-Script dùng Python ≥3.12 và `.venv/bin/python`, các bước giống Windows. Nếu bản Linux thiếu `venv`/`pip`, cài gói tương ứng của hệ điều hành. Trên máy không có desktop, tự mở URL trên máy khách; việc tự mở trình duyệt có thể không khả dụng.
+Script dùng Python ≥3.12 và `.venv/bin/python`, các bước giống Windows, có lưu hash dependencies và chờ Enter khi kết thúc trong terminal tương tác. Nếu bản Linux thiếu `venv`/`pip`, cài gói tương ứng của hệ điều hành. Trên máy không có desktop, tự mở URL trên máy khách; việc tự mở trình duyệt có thể không khả dụng.
 
 ## Mock và cấu hình
 
