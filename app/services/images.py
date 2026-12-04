@@ -1,7 +1,19 @@
-"""T3 owns local image decoding, safe storage and authorized retrieval."""
-from dataclasses import dataclass
+﻿"""Strict static-image decoding and safe private storage."""
+import hashlib
+import shutil
+import warnings
+from contextlib import closing
+from dataclasses import dataclass, replace
+from io import BytesIO
+from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from app.auth import ApiError
 from app.config import Settings
+from app.db import connect
 
 INLINE_RAW_LIMIT = 12 * 1024 * 1024
 
@@ -20,20 +32,139 @@ class ProcessedImage:
     bytes: int
 
 
+def safe_data_path(relative: str, *, settings: Settings) -> Path:
+    root = settings.DATA_DIR.resolve()
+    candidate = (root / relative).resolve()
+    if Path(relative).is_absolute() or not candidate.is_relative_to(root) or candidate == root:
+        raise ApiError(404, "image_not_found", "File not found.")
+    return candidate
+
+
+def _uuid(value: str) -> str:
+    try:
+        return str(UUID(value))
+    except ValueError:
+        raise ApiError(422, "invalid_image", "Invalid image storage identifier.") from None
+
+
+def _magic(raw: bytes) -> str | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "WEBP"
+    return None
+
+
 def process_image(raw: bytes, original_name: str, *, settings: Settings) -> ProcessedImage:
-    """Validate PNG/JPEG/WEBP magic+decode, bytes/pixels, reject animation; EXIF
-    transpose/strip, composite RGBA neutral gray, RGB, resize <= IMAGE_MAX_SIDE
-    without upscaling, JPEG q90 or lossless PNG, 320px thumbnail. UUID storage paths
-    relative to DATA_DIR; hash and dimensions refer to processed bytes.
-    """
-    raise NotImplementedError
+    expected = _magic(raw)
+    if not raw or len(raw) > settings.IMAGE_MAX_BYTES or expected is None:
+        raise ApiError(422, "invalid_image", "Use a static PNG, JPEG or WEBP within the image byte limit.")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(raw)) as probe:
+                if probe.format != expected or probe.width * probe.height > settings.IMAGE_MAX_PIXELS:
+                    raise ValueError("Image dimensions or format rejected")
+                if getattr(probe, "n_frames", 1) != 1:
+                    raise ValueError("Animated images are unsupported")
+                probe.verify()
+            with Image.open(BytesIO(raw)) as source:
+                image = ImageOps.exif_transpose(source)
+                if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+                    rgba = image.convert("RGBA")
+                    background = Image.new("RGBA", rgba.size, (240, 240, 240, 255))
+                    image = Image.alpha_composite(background, rgba).convert("RGB")
+                else:
+                    image = image.convert("RGB")
+                image.thumbnail((settings.IMAGE_MAX_SIDE, settings.IMAGE_MAX_SIDE), Image.Resampling.LANCZOS)
+                # Rebuild pixel storage to discard EXIF, ICC, comments and ancillary metadata.
+                image = Image.frombytes("RGB", image.size, image.tobytes())
+    except (ValueError, OSError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombWarning, Image.DecompressionBombError):
+        raise ApiError(422, "invalid_image", "Image is invalid, animated, or exceeds the pixel limit.") from None
+    output_format = "PNG" if expected == "PNG" and image.getcolors(maxcolors=256) is not None else "JPEG"
+    suffix = ".png" if output_format == "PNG" else ".jpg"
+    processed = BytesIO()
+    image.save(processed, format=output_format, **({"quality": 90} if output_format == "JPEG" else {}))
+    encoded = processed.getvalue()
+    thumbnail = image.copy()
+    thumbnail.thumbnail((320, 320), Image.Resampling.LANCZOS)
+    thumb = BytesIO()
+    thumbnail.save(thumb, format="JPEG", quality=90)
+    image_id = str(uuid4())
+    # Contract has no product_id argument: stage in its own UUID directory, then attach.
+    directory = Path("images") / image_id
+    paths = [directory / (image_id + "-original." + {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}[expected]),
+             directory / (image_id + suffix), directory / (image_id + "-thumb.jpg")]
+    folder = safe_data_path(directory.as_posix(), settings=settings)
+    folder.mkdir(parents=True, exist_ok=False)
+    try:
+        for path, data in zip(paths, (raw, encoded, thumb.getvalue())):
+            safe_data_path(path.as_posix(), settings=settings).write_bytes(data)
+    except BaseException:
+        shutil.rmtree(folder)
+        raise
+    name = original_name.replace("\\", "/").rsplit("/", 1)[-1] or "image"
+    return ProcessedImage(image_id, name, *(p.as_posix() for p in paths),
+                          hashlib.sha256(encoded).hexdigest(), "image/png" if output_format == "PNG" else "image/jpeg",
+                          image.width, image.height, len(encoded))
+
+
+def attach_image(image: ProcessedImage, product_id: str, *, settings: Settings) -> ProcessedImage:
+    destination = Path("images") / _uuid(product_id)
+    folder = safe_data_path(destination.as_posix(), settings=settings)
+    folder.mkdir(parents=True, exist_ok=True)
+    updates: dict[str, str] = {}
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for key in ("stored_path", "processed_path", "thumb_path"):
+            previous = safe_data_path(getattr(image, key), settings=settings)
+            relative = destination / previous.name
+            target = safe_data_path(relative.as_posix(), settings=settings)
+            previous.replace(target)
+            moved.append((previous, target))
+            updates[key] = relative.as_posix()
+    except BaseException:
+        for previous, target in reversed(moved):
+            target.replace(previous)
+        raise
+    old_folder = safe_data_path(str(Path(image.stored_path).parent), settings=settings)
+    if old_folder != folder:
+        old_folder.rmdir()
+    return replace(image, **updates)
+
+
+def remove_image_files(image: ProcessedImage | dict[str, Any], *, settings: Settings) -> None:
+    for key in ("stored_path", "processed_path", "thumb_path"):
+        relative = image[key] if isinstance(image, dict) else getattr(image, key)
+        path = safe_data_path(relative, settings=settings)
+        path.unlink(missing_ok=True)
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
+
+
+def delete_product_images(product_id: str, *, settings: Settings) -> None:
+    # Also handles images moved by merges whose directory belongs to the source UUID.
+    with closing(connect(settings)) as conn:
+        rows = conn.execute("SELECT * FROM product_images WHERE product_id=?", (product_id,)).fetchall()
+    for row in rows:
+        remove_image_files(dict(row), settings=settings)
+    folder = safe_data_path("images/" + _uuid(product_id), settings=settings)
+    if folder.exists():
+        shutil.rmtree(folder)
 
 
 def validate_inline_images(images: list[tuple[bytes, str]]) -> None:
-    """Reject combined raw bytes over 12 MiB; never silently use Files API."""
-    raise NotImplementedError
+    if sum(len(raw) for raw, _ in images) > INLINE_RAW_LIMIT:
+        raise ApiError(422, "image_limit", "Combined processed images exceed the 12 MiB inline limit.")
 
 
 def get_owned_image(product_id: str, image_id: str, *, user: dict[str, Any], settings: Settings) -> dict[str, Any]:
-    """Return row only for product owner/admin; absent and foreign IDs both 404."""
-    raise NotImplementedError
+    with closing(connect(settings)) as conn:
+        row = conn.execute("SELECT i.*, p.owner_id FROM product_images i JOIN products p ON p.id=i.product_id WHERE i.product_id=? AND i.id=?", (product_id, image_id)).fetchone()
+    if row is None or (user["role"] != "admin" and row["owner_id"] != user["id"]):
+        raise ApiError(404, "image_not_found", "Image not found.")
+    return dict(row)

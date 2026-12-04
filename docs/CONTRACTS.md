@@ -738,3 +738,11 @@ cache_key to support the agreed downstream validation/cache/staleness contracts.
 Secure cookies can be forced by a constructor-only option without adding an
 extra environment key. All other work follows the design; real Gemini, engine,
 content endpoints, UI and administration remain intentional T2/T3/T4 stubs.
+
+### Coordinator addition: reject current revision
+
+POST `/api/products/{id}/reject` accepts `{"revision_id":"uuid","reason":null}`;
+reason is optional, nullable, maximum 500 characters. Ownership/admin rules apply.
+A non-current revision returns 409 `revision_not_current`. Set the current
+revision's approval_state to rejected from draft/needs_review/approved, audit
+`listing.reject`, and return `{"product":Product,"revision":Revision}` (200).
