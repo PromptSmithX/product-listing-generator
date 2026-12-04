@@ -1,0 +1,3 @@
+{% extends "base.html" %}
+{% block scripts %}<script type="module" src="{{ url_for('static', path='shell.js') }}"></script>{% endblock %}
+{% block content %}<section class="empty-state"><span class="eyebrow">403 · QUYỀN TRUY CẬP</span><h1>Trang dành cho quản trị viên</h1><p>Tài khoản của bạn không có quyền truy cập trang này.</p><a class="button primary" href="/">Về không gian làm việc</a></section>{% endblock %}
