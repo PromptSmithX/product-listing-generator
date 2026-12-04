@@ -1,4 +1,5 @@
 import { $, api, bind, busy, confirmAction, copy, fillSelect, node, pollVisible, renderQuota, renderTable, run, safeImage, session, tell, uploadForm } from './common.js';
+import { isAutoProductType, normalizeProductType, planGenerateOverrides } from './overrides.js';
 
 const statusNames = { queued: 'Đang chờ', running: 'Đang tạo', retry_wait: 'Chờ thử lại', waiting_quota: 'Chờ quota', succeeded: 'Đã tạo', failed: 'Lỗi', needs_review: 'Cần kiểm tra', interrupted: 'Gián đoạn', canceled: 'Đã hủy', draft: 'Bản nháp', approved: 'Đã duyệt', rejected: 'Đã từ chối', stale: 'Cần cập nhật' };
 const activeStates = ['queued', 'running', 'retry_wait', 'waiting_quota'];
@@ -34,12 +35,21 @@ function inlineField(product, field, placeholder) {
   input.value = product[field];
   input.placeholder = placeholder;
   input.maxLength = field === 'sku' ? 256 : 512;
+  if (field === 'product_type') input.setAttribute('list', 'product-type-options');
   input.setAttribute('aria-label', `${placeholder}: ${product.display_name}`);
   input.addEventListener('change', () => run(async () => {
+    const value = field === 'product_type' ? normalizeProductType(input.value) : input.value;
+    input.value = value;
+    if (value === product[field]) return;
     input.disabled = true;
     try {
-      const updated = await patchProduct(product, { [field]: input.value });
+      const updated = await patchProduct(product, { [field]: value });
       Object.assign(product, updated);
+      if (state.review?.id === product.id && !state.editing && !reviewHasFocus()) {
+        state.review = product;
+        renderReview();
+      }
+      if (!document.activeElement?.classList.contains('inline-input')) renderProducts();
       tell('Đã lưu thay đổi.');
     } catch (error) { input.value = product[field]; throw error; }
     finally { input.disabled = false; }
@@ -69,6 +79,7 @@ function renderProducts() {
       const img = node('img'); img.src = safeImage(product.images[0].thumb_url); img.alt = product.display_name; img.loading = 'lazy'; img.className = 'thumbnail'; imageCell.append(img);
     }
     const nameCell = node('td'); nameCell.append(inlineField(product, 'sku', 'SKU'), inlineField(product, 'display_name', 'Tên file'));
+    const typeCell = node('td'); typeCell.append(inlineField(product, 'product_type', 'Loại sản phẩm'));
     const titleCell = node('td'); titleCell.append(node('p', product.current_revision?.title || 'Chưa tạo nội dung', 'table-title'));
     const chips = node('div', null, 'status-chips');
     if (product.latest_job) {
@@ -89,7 +100,7 @@ function renderProducts() {
         run(() => copy(`${revision.title}\n\n${revision.description}\n\n${revision.tags.join(profileFor(product).tag_delimiter || ', ')}`));
       }); actionCell.append(copyButton);
     }
-    row.append(checkCell, imageCell, nameCell, titleCell, actionCell);
+    row.append(checkCell, imageCell, nameCell, typeCell, titleCell, actionCell);
     return row;
   });
   $('products-body').replaceChildren(...rows);
@@ -174,6 +185,7 @@ function renderReview() {
   $('review-panel').classList.add('open');
   $('review-name').textContent = product.sku || product.display_name;
   $('review-empty').hidden = true; $('review-content').hidden = false;
+  $('review-product-type').value = product.product_type || 'Auto';
   $('review-images').replaceChildren(...product.images.map((image) => {
     const link = node('a'); link.href = safeImage(image.full_url); link.target = '_blank'; link.rel = 'noopener';
     const img = node('img'); img.src = safeImage(image.full_url); img.alt = image.original_name; img.loading = 'lazy'; link.append(img); return link;
@@ -245,7 +257,7 @@ async function upload(files) {
     for (let start = 0; start < images.length; start += batchSize) {
       const chunk = images.slice(start, start + batchSize);
       const form = new FormData(); chunk.forEach((file) => form.append('files', file, file.name));
-      form.set('profile_id', $('profile-select').value); form.set('language', $('language-select').value); form.set('product_type', $('product-type').value || 'Auto'); form.set('verified_facts', JSON.stringify(facts));
+      form.set('profile_id', $('profile-select').value); form.set('language', $('language-select').value); form.set('product_type', normalizeProductType($('product-type').value)); form.set('verified_facts', JSON.stringify(facts));
       $('upload-label').textContent = `Đang tải ${completed + 1}–${completed + chunk.length} / ${images.length} ảnh…`;
       try {
         const result = await uploadForm('/api/products', form, (fraction) => { $('upload-progress').value = (completed + fraction * chunk.length) / images.length * 100; });
@@ -264,6 +276,49 @@ async function upload(files) {
     await loadProducts();
   }
 }
+function toolbarSettings() {
+  return {
+    profile_id: $('profile-select').value,
+    language: $('language-select').value,
+    product_type: normalizeProductType($('product-type').value),
+  };
+}
+function confirmGenerate(candidates, quota, toolbar, plan) {
+  const dialog = $('generate-dialog');
+  const profileName = state.profiles.find((p) => p.id === toolbar.profile_id)?.name || toolbar.profile_id;
+  $('generate-summary').textContent = `${candidates.length} sản phẩm, tối đa ${candidates.length} request lần đầu. Quota còn ${quota.remaining_today}. Cache phù hợp không tốn request; retry có thể dùng thêm quota. Phần vượt quota sẽ chờ.`;
+  const applyRow = $('generate-apply-row');
+  const applyCheckbox = $('generate-apply-settings');
+  const fieldLabels = { profile_id: 'Profile', language: 'Ngôn ngữ', product_type: 'Loại sản phẩm' };
+  const changeParts = [];
+  if (plan.changedFields.includes('profile_id')) changeParts.push(`Profile → ${profileName}`);
+  if (plan.changedFields.includes('language')) changeParts.push(`Ngôn ngữ → ${toolbar.language}`);
+  if (plan.changedFields.includes('product_type')) changeParts.push(`Loại sản phẩm → ${toolbar.product_type}`);
+  const changesText = changeParts.join(' · ');
+  const savedTypes = [...new Set(candidates.map((p) => p.product_type || 'Auto'))].slice(0, 3).join(', ');
+  const updateSummary = () => {
+    if (!plan.items.length) {
+      const typeLabel = isAutoProductType(toolbar.product_type) ? `giữ theo từng sản phẩm (${savedTypes})` : toolbar.product_type;
+      $('generate-settings-summary').textContent = `Thiết lập sẽ dùng: Profile ${profileName} · Ngôn ngữ ${toolbar.language} · Loại sản phẩm: ${typeLabel}.`;
+    } else if (applyCheckbox.checked) {
+      $('generate-settings-summary').textContent = `Sẽ cập nhật ${plan.items.length} sản phẩm trước khi tạo: ${changesText}.`;
+    } else {
+      $('generate-settings-summary').textContent = `Giữ nguyên thiết lập đang lưu của từng sản phẩm (${savedTypes}). Có ${plan.items.length} sản phẩm khác toolbar (${changesText}).`;
+    }
+  };
+  applyRow.hidden = plan.items.length === 0;
+  applyCheckbox.checked = plan.defaultChecked;
+  const fieldNames = plan.changedFields.map((field) => fieldLabels[field] || field).join(', ');
+  $('generate-apply-label').textContent = `Áp dụng thiết lập đang chọn cho ${plan.items.length} sản phẩm trước khi tạo (${fieldNames})`;
+  applyCheckbox.onchange = updateSummary;
+  updateSummary();
+  dialog.returnValue = 'cancel';
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener('close', () => {
+    applyCheckbox.onchange = null;
+    resolve({ confirmed: dialog.returnValue === 'accept', apply: plan.items.length > 0 && applyCheckbox.checked });
+  }, { once: true }));
+}
 async function generate(all) {
   const button = all ? $('generate-all') : $('generate-selected');
   await busy(button, async () => {
@@ -271,12 +326,24 @@ async function generate(all) {
     const candidates = products.filter((p) => !isActive(p.latest_job));
     if (!candidates.length) { tell('Không có sản phẩm sẵn sàng tạo.', true); return; }
     const quota = await api('/api/quota'); state.quota = quota; renderQuota(quota);
-    if (!(await confirmAction('Tạo nội dung theo lô?', `${candidates.length} sản phẩm, tối đa ${candidates.length} request lần đầu. Quota còn ${quota.remaining_today}. Cache phù hợp không tốn request; retry có thể dùng thêm quota. Phần vượt quota sẽ chờ.`, 'Tạo nội dung'))) return;
+    const toolbar = toolbarSettings();
+    const plan = planGenerateOverrides(candidates, toolbar);
+    const decision = await confirmGenerate(candidates, quota, toolbar, plan);
+    if (!decision.confirmed) return;
+    if (decision.apply) {
+      for (const { product, patch } of plan.items) {
+        Object.assign(product, await patchProduct(product, patch));
+      }
+    }
     for (let start = 0; start < candidates.length; start += 100) {
       const result = await api('/api/jobs', { method: 'POST', body: { product_ids: candidates.slice(start, start + 100).map((p) => p.id), mode: 'generate_all', idempotency_key: crypto.randomUUID(), force: false, confirm_quota: true } });
       result.items.forEach((job) => state.batch.add(job.id));
     }
     tell('Đã đưa tác vụ vào hàng đợi.'); await loadProducts();
+    if (state.review && !state.editing && !reviewHasFocus()) {
+      state.review = await api(productUrl(state.review.id));
+      renderReview();
+    }
   });
 }
 async function approve() {
@@ -345,13 +412,30 @@ async function initialize() {
     const result = await api('/api/products/merge', { method: 'POST', body: { product_ids: products.map((p) => p.id), expected_updated_at: Object.fromEntries(products.map((p) => [p.id, p.updated_at])) } });
     state.selected.clear(); state.selected.add(result.id); await loadProducts(); await openReview(result.id);
   });
-  bind('apply-settings', async () => {
+  bind('apply-settings', async () => busy($('apply-settings'), async () => {
     if (!state.selected.size) { tell('Chọn sản phẩm cần cập nhật.', true); return; }
     const facts = JSON.parse($('verified-facts').value);
+    const toolbar = toolbarSettings();
     const products = (await allProducts()).filter((p) => state.selected.has(p.id));
-    for (const product of products) await patchProduct(product, { profile_id: $('profile-select').value, language: $('language-select').value, product_type: $('product-type').value || 'Auto', verified_facts: facts });
-    await loadProducts(); if (state.review) await refreshReview(); tell('Đã cập nhật dữ kiện; bản cũ cần được kiểm tra lại.');
-  });
+    for (const product of products) await patchProduct(product, { ...toolbar, verified_facts: facts });
+    await loadProducts(); if (state.review) await refreshReview(); tell('Đã cập nhật thiết lập cho mục đã chọn.');
+  }));
+  bind('review-product-type', async () => {
+    if (!state.review) return;
+    const input = $('review-product-type');
+    const value = normalizeProductType(input.value);
+    input.value = value;
+    if (value === state.review.product_type) return;
+    input.disabled = true;
+    try {
+      const updated = await patchProduct(state.review, { product_type: value });
+      state.review = updated;
+      const row = state.products.find((p) => p.id === updated.id);
+      if (row) Object.assign(row, updated);
+      renderReview(); renderProducts(); tell('Đã lưu loại sản phẩm.');
+    } catch (error) { input.value = state.review.product_type || 'Auto'; throw error; }
+    finally { input.disabled = false; }
+  }, 'change');
   bind('cancel-pending', async () => {
     if (!(await confirmAction('Hủy tác vụ đang chờ?', state.selected.size ? 'Hủy tác vụ chưa chạy của các sản phẩm đã chọn.' : 'Hủy tất cả tác vụ chưa chạy của bạn.'))) return;
     const products = await allProducts();

@@ -317,7 +317,12 @@ class Worker:
             # Ignore unsolicited model titles/evidence even from an injected client.
             data = metadata.model_dump()
             metadata = RefreshMetadata.model_validate({key: data[key] for key in RefreshMetadata.model_fields})
-        validated = validation.validate_metadata(metadata, ProfileConstraints.model_validate(snapshot["profile"]["constraints"]), approved_title=snapshot["task_data"].get("approved_title") if refresh else None)
+        validated = validation.validate_metadata(
+            metadata,
+            ProfileConstraints.model_validate(snapshot["profile"]["constraints"]),
+            approved_title=snapshot["task_data"].get("approved_title") if refresh else None,
+            product_type=snapshot["task_data"].get("product_type"),
+        )
         metadata = validated.metadata
         timestamp = utcnow(self.clock)
         source = "mock" if self.settings.GEMINI_MOCK else "gemini"

@@ -54,3 +54,19 @@ def test_limits_in_separate_sentences_are_checked_separately():
 
 def test_tag_sentence_can_reference_title_without_bypassing_tag_limit():
     assert detect_conflicts("Tags derived from the title, each max 40 characters.", ProfileConstraints())
+
+
+def test_composed_prompt_includes_staff_verified_product_type_guardrail():
+    result = compose_prompt(
+        business_prompt=(ROOT_DIR / "prompts/default.md").read_text(encoding="utf-8"),
+        profile=ProfileConstraints(),
+        marketplace="General",
+        language="en-US",
+    )
+    assert "task_data.product_type" in result
+    assert "staff-verified" in result
+    assert "visual_evidence.product_type" in result
+    assert "needs_review=true" in result
+    assert not detect_conflicts(result, ProfileConstraints())
+    task = build_task_data(mode="generate_all", profile=ProfileConstraints(), verified_facts={}, language="en-US", product_type="áo")
+    assert task["product_type"] == "áo"

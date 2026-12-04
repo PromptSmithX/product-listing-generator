@@ -50,3 +50,28 @@ def test_refresh_title_anchor_and_language_warning():
     assert not result.errors
     assert any("Language" in w for w in result.warnings)
     assert not hasattr(result.metadata, "title")
+
+
+@pytest.mark.parametrize("product_type,title,expect_warning", [
+    ("Hoodie", "Mountain Retro Poster Wall Art", True),
+    ("Hoodie", "Mountain Retro Hoodie Sweatshirt", False),
+    ("Hoodie", "Mountain Retro Hooded Sweatshirt", False),
+    ("T-Shirt", "Funny Cat Graphic Tee For Cat Lovers", False),
+    ("T-Shirt", "Funny Cat Ceramic Mug", True),
+    ("Poster", "Halloween Pumpkin Wall Art Print", False),
+    ("Auto", "Mountain Retro Poster Wall Art", False),
+    ("áo", "Mountain Retro Poster Wall Art", False),
+    ("áo hoodie", "Mountain Retro Shirt", False),
+])
+def test_ascii_non_auto_product_type_warning_only(product_type, title, expect_warning):
+    result = validate_metadata(meta(title=title), ProfileConstraints(title_min_chars=10), product_type=product_type)
+    assert not result.errors
+    has_type_warning = any("verified product type" in w for w in result.warnings)
+    assert has_type_warning is expect_warning
+
+
+def test_refresh_checks_approved_title_against_ascii_product_type():
+    data = RefreshMetadata(description="Grounded description " * 8, tags=[f"tag {i}" for i in range(13)], needs_review=False, warnings=[])
+    result = validate_metadata(data, ProfileConstraints(title_min_chars=10), approved_title="Mountain Retro Poster", product_type="Hoodie")
+    assert not result.errors
+    assert any("Hoodie" in w for w in result.warnings)
