@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Đăng nhập · Listing Studio{% endblock %}
+{% block scripts %}<script type="module" src="{{ url_for('static', path='login.js') }}"></script>{% endblock %}
+{% block content %}
+<div class="login-layout">
+  <section class="login-intro"><span class="eyebrow">KHÔNG GIAN LÀM VIỆC CHO ĐỘI NGŨ</span><h1>Từ hình ảnh.<br>Đến nội dung<br>được duyệt.</h1><p>Tạo title, description và tags theo lô.<br>Kiểm tra từng sản phẩm, xuất khi sẵn sàng.</p><span class="intro-line"></span><small>Một sản phẩm · Một lần tạo · Bạn kiểm soát nội dung</small></section>
+  <section class="login-card"><span class="eyebrow">CHÀO MỪNG TRỞ LẠI</span><h2>Đăng nhập</h2><p class="muted">Dùng tài khoản do quản trị viên cấp.</p>
+    <form id="login-form"><label>Tên tài khoản<input name="username" autocomplete="username" maxlength="128" required autofocus></label><label>Mật khẩu<input name="password" type="password" autocomplete="current-password" maxlength="1024" required></label><p id="login-error" class="error" role="alert"></p><button class="primary full" type="submit">Vào không gian làm việc <span aria-hidden="true">→</span></button></form>
+    <p class="privacy-note">Ảnh và dữ kiện được gửi đến Google khi bạn chủ động tạo nội dung. Chỉ tải lên dữ liệu được phép chia sẻ.</p>
+  </section>
+</div>
+{% endblock %}

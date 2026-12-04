@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>{% block title %}Product Listing Generator{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='app.css') }}">
+  {% block scripts %}{% endblock %}
+</head>
+<body>
+<a class="skip-link" href="#main">Đến nội dung chính</a>
+<header class="header">
+  <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">L</span><span>Listing Studio<small>Product Listing Generator</small></span></a>
+  {% if user %}
+  <div class="header-stats" aria-label="Quota hiện tại">
+    <span class="model">{{ model }}</span>
+    <span><strong id="header-rpm">{{ app_rpm }}</strong> RPM</span>
+    <span><strong id="header-usage">—/{{ app_rpd }}</strong> hôm nay</span>
+    <span>Hàng đợi <strong id="header-queue">—</strong></span>
+  </div>
+  {% endif %}
+  <div class="header-account">
+    <span id="mock-badge" class="chip mock" {% if not mock %}hidden{% endif %}>MOCK MODE</span>
+    {% if user %}<span class="username">{{ user.username }}</span>{% if user.role == 'admin' %}<a href="/admin" class="nav-link">Admin</a>{% endif %}<button id="logout" class="quiet">Đăng xuất</button>{% endif %}
+  </div>
+</header>
+{% if user %}<div class="quota-strip"><span>Đặt lại quota: <time id="reset-local">—</time> <span class="muted">giờ máy · <time id="reset-pacific">—</time> Pacific</span></span><span id="queue-notice" role="status"></span></div>{% endif %}
+<div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+<main id="main">{% block content %}{% endblock %}</main>
+<dialog id="confirm-dialog" class="modal compact">
+  <form method="dialog"><span class="eyebrow">XÁC NHẬN THAO TÁC</span><h2 id="confirm-title">Xác nhận</h2><p id="confirm-message"></p><div class="dialog-actions"><button value="cancel">Quay lại</button><button id="confirm-accept" class="primary" value="accept">Xác nhận</button></div></form>
+</dialog>
+</body>
+</html>
