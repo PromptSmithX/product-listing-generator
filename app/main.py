@@ -98,6 +98,7 @@ class RequestSecurityMiddleware:
             return await error_response(exc.status_code, exc.detail["code"], exc.detail["message"])(scope, receive, send)
         consumed = 0
         started = False
+        completed = False
 
         async def limited_receive():
             nonlocal consumed
@@ -109,21 +110,33 @@ class RequestSecurityMiddleware:
             return message
 
         async def secure_send(message):
-            nonlocal started
+            nonlocal started, completed
             if message["type"] == "http.response.start":
                 started = True
                 headers = list(message.get("headers", []))
                 existing = {name.lower() for name, _ in headers}
                 headers.extend((k.lower().encode(), v.encode()) for k, v in SECURITY_HEADERS.items() if k.lower().encode() not in existing)
                 message["headers"] = headers
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                completed = True
             await send(message)
 
         try:
             await self.app(scope, limited_receive, secure_send)
         except BodyTooLarge:
             if started:
-                raise
-            await error_response(413, "body_too_large", "Upload exceeds the request size limit.")(scope, receive, send)
+                if not completed:
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+            else:
+                await error_response(413, "body_too_large", "Upload exceeds the request size limit.")(scope, receive, send)
+        except Exception as exc:
+            # ServerErrorMiddleware rethrows handled exceptions to Uvicorn, which
+            # would log raw exception text/tracebacks. Contain them at this boundary.
+            logger.error("Unhandled request error (%s)", type(exc).__name__)
+            if not started:
+                await error_response(500, "internal_error", "An internal error occurred.")(scope, receive, send)
+            elif not completed:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
 def create_app(settings: Settings | None = None, gemini_client: Any = None, clock: Clock | None = None, start_worker: bool = True) -> FastAPI:

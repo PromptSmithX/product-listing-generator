@@ -9,6 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MODEL = "gemini-3.1-flash-lite"
+UPLOAD_REQUEST_FILES = 20
 
 
 class Settings(BaseSettings):
@@ -34,7 +35,7 @@ class Settings(BaseSettings):
     IMAGE_MAX_BYTES: int = Field(default=10485760, gt=0)
     IMAGE_MAX_PIXELS: int = Field(default=40000000, gt=0)
     MAX_IMAGES_PER_PRODUCT: int = Field(default=4, gt=0)
-    MAX_FILES_PER_UPLOAD: int = Field(default=100, gt=0)
+    MAX_FILES_PER_UPLOAD: int = Field(default=100, gt=0, le=100)
     DEFAULT_LANGUAGE: str = "en-US"
     GEMINI_MOCK: bool = False
     DATA_DIR: Path = Path("./data")
@@ -48,6 +49,13 @@ class Settings(BaseSettings):
     @classmethod
     def blank_tpm(cls, value: Any) -> Any:
         return None if value == "" else value
+
+    @field_validator("WORKER_CONCURRENCY", mode="before")
+    @classmethod
+    def literal_concurrency_from_env(cls, value: Any) -> Any:
+        # BaseSettings supplies dotenv/environment scalars as strings. Literal[int]
+        # otherwise rejects the documented WORKER_CONCURRENCY=1 configuration.
+        return 1 if value == "1" else value
 
     @model_validator(mode="after")
     def validate_limits(self) -> "Settings":
@@ -67,9 +75,14 @@ class Settings(BaseSettings):
         return self._cookie_secure
 
     @property
+    def upload_request_files(self) -> int:
+        """Fixed request chunk ceiling, reduced to fit smaller selected batches."""
+        return min(UPLOAD_REQUEST_FILES, self.MAX_FILES_PER_UPLOAD)
+
+    @property
     def upload_max_bytes(self) -> int:
         """Whole multipart body cap, allowing one MiB of form overhead."""
-        return self.IMAGE_MAX_BYTES * self.MAX_FILES_PER_UPLOAD + 1048576
+        return self.IMAGE_MAX_BYTES * self.upload_request_files + 1048576
 
     @classmethod
     def for_tests(cls, **values: Any) -> "Settings":
