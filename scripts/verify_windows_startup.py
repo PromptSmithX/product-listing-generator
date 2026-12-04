@@ -29,16 +29,19 @@ def main():
     result = subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(target / ".venv"), str(ROOT / ".venv")], capture_output=True, text=True)
     assert result.returncode == 0, "Could not create isolated venv junction"
     env = {key: value for key, value in os.environ.items() if key not in {"APP_SECRET_KEY", "GEMINI_MOCK", "DATA_DIR", "GEMINI_API_KEY", "APP_HOST", "APP_PORT"}}
-    env.update(PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+    env.update(PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1", PYTHONUTF8="1")
     command = ["cmd", "/d", "/c", str(target / "start.bat")]
-    first = subprocess.run(command, cwd=artifacts, env=env, input="", capture_output=True, text=True, timeout=60)
-    assert (target / ".env").exists() and "Created .env" in first.stdout
+    first = subprocess.run(command, cwd=artifacts, env=env, input="", capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert first.returncode == 1
+    assert (target / ".env").exists() and "Đã tạo .env" in first.stdout
+    assert "Đã tạo APP_SECRET_KEY" in first.stdout
+    assert "Khởi động thất bại" in first.stdout
     text = (target / ".env").read_text(encoding="utf-8").replace("GEMINI_MOCK=0", "GEMINI_MOCK=1")
     (target / ".env").write_text(text, encoding="utf-8")
-    second = subprocess.run(command, cwd=artifacts, env=env, input="", capture_output=True, text=True, timeout=60)
+    second = subprocess.run(command, cwd=artifacts, env=env, input="", capture_output=True, text=True, encoding="utf-8", timeout=60)
     (artifacts / "start-bat.log").write_text(first.stdout + first.stderr + second.stdout + second.stderr, encoding="utf-8")
-    assert "Generated APP_SECRET_KEY" in second.stdout
-    assert "No active administrator" in second.stdout and "Admin username:" in second.stdout
+    assert "bỏ qua cài đặt" in second.stdout
+    assert "Chưa có quản trị viên hoạt động" in second.stdout and "Admin username:" in second.stdout
     assert (target / "data/mock.sqlite3").exists()
     secret = dotenv_values(target / ".env")["APP_SECRET_KEY"]
     assert len(secret) >= 48 and secret not in first.stdout + first.stderr + second.stdout + second.stderr

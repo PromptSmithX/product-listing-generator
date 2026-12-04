@@ -23,7 +23,7 @@ async function overview() {
   $('admin-reset-pacific').textContent = `${localDate(q.next_reset_at, true)} Pacific`;
   $('queue-counts').replaceChildren(...Object.entries(data.queue_counts).map(([key, count]) => node('span', `${key}: ${count}`, 'chip')));
   renderTable($('jobs-by-user'), [{ key: 'username', label: 'Tài khoản' }, { key: 'state', label: 'Trạng thái' }, { key: 'count', label: 'Số tác vụ' }], data.jobs_by_user);
-  renderTable($('recent-errors'), [{ key: 'id', label: 'Tác vụ' }, { key: 'error_code', label: 'Mã lỗi' }, { key: 'updated_at', label: 'Thời gian UTC' }], data.recent_errors);
+  renderTable($('recent-errors'), [{ key: 'id', label: 'Tác vụ' }, { key: 'error_code', label: 'Mã lỗi' }, { key: 'error_message', label: 'Thông báo lỗi' }, { key: 'updated_at', label: 'Thời gian UTC' }], data.recent_errors);
 }
 async function users() {
   const data = await adminApi(`users?page=${state.usersPage}`);

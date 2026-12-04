@@ -16,6 +16,43 @@ ErrorKind = Literal["rate_rpm", "rate_rpd", "rate_unknown", "server", "timeout",
 ERROR_KINDS = {"rate_rpm", "rate_rpd", "rate_unknown", "server", "timeout", "bad_request", "auth", "model_not_found", "safety", "empty", "truncated", "invalid_json"}
 
 
+def sanitize_detail(value: str) -> str:
+    """Redact credentials before truncation so a cut-off key cannot escape."""
+    value = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED]", value)
+    value = re.sub(r'''(?i)\b(?:[a-z_-]*api[_-]?)?key\s*=\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&;,]+)''', "key=[REDACTED]", value)
+    value = re.sub(r"(?i)\bBearer\s+[^\s,;]+", "Bearer [REDACTED]", value)
+    return " ".join(value.split())
+
+
+def gemini_json_schema(model: type[Metadata] | type[RefreshMetadata]) -> dict[str, Any]:
+    """Inline Pydantic refs and omit unsupported schema annotations on the wire.
+
+    Property names (including the required metadata field `title`) are data,
+    not schema keywords. Strict extra-field rejection still happens locally.
+    """
+    source = model.model_json_schema()
+
+    def clean(value: Any, refs: tuple[str, ...] = ()) -> Any:
+        if isinstance(value, list):
+            return [clean(item, refs) for item in value]
+        if not isinstance(value, dict):
+            return value
+        if "$ref" in value:
+            ref = value["$ref"]
+            if not ref.startswith("#/") or ref in refs:
+                raise ValueError("Unsupported or recursive output schema reference")
+            target = source
+            for part in ref[2:].split("/"):
+                target = target[part.replace("~1", "/").replace("~0", "~")]
+            return clean({**target, **{k: v for k, v in value.items() if k != "$ref"}}, (*refs, ref))
+        return {key: ({name: clean(item, refs) for name, item in item_value.items()}
+                      if key == "properties" else clean(item_value, refs))
+                for key, item_value in value.items()
+                if key not in {"additionalProperties", "additional_properties", "title", "$defs"}}
+
+    return clean(source)
+
+
 @dataclass(frozen=True)
 class GeminiResult:
     parsed: Metadata | RefreshMetadata
@@ -35,7 +72,7 @@ class GeminiClient(Protocol):
 class GeminiError(Exception):
     kind: ErrorKind
 
-    def __init__(self, kind: ErrorKind, message: str = "Gemini request failed.", *, retry_after_seconds: float | None = None) -> None:
+    def __init__(self, kind: ErrorKind, message: str = "Gemini request failed.", *, retry_after_seconds: float | None = None, detail: str | None = None) -> None:
         if kind not in ERROR_KINDS:
             raise ValueError("Unknown Gemini error kind")
         if retry_after_seconds is not None and retry_after_seconds < 0:
@@ -43,6 +80,7 @@ class GeminiError(Exception):
         super().__init__(message)
         self.kind = kind
         self.retry_after_seconds = retry_after_seconds
+        self.detail = sanitize_detail(detail)[:380] if detail else None
 
 
 class GeminiRateLimitError(GeminiError):
@@ -146,7 +184,7 @@ class RealGeminiClient:
                           *[types.Part.from_bytes(data=raw, mime_type=mime) for raw, mime in images]],
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt, response_mime_type="application/json",
-                    response_schema=schema, temperature=0.2, max_output_tokens=4096,
+                    response_json_schema=gemini_json_schema(schema), temperature=0.2, max_output_tokens=4096,
                     thinking_config=types.ThinkingConfig(thinking_level="MINIMAL")),
             )
             feedback = getattr(response, "prompt_feedback", None)
@@ -180,12 +218,33 @@ def _enum_name(value: Any) -> str:
 
 
 def classify_error(exc: Exception) -> GeminiError:
-    """Read structured provider fields only; never propagate provider messages."""
-    import httpx
+    """Expose only a bounded, redacted provider message, never request/response bodies."""
     from google.genai import errors
 
     if isinstance(exc, GeminiError):
         return exc
+    result = _classify_error(exc)
+    if isinstance(exc, errors.APIError):
+        code = getattr(exc, "code", None) or getattr(getattr(exc, "response", None), "status_code", 0)
+        code = code if isinstance(code, int) else 0
+        status = str(getattr(exc, "status", "") or "UNKNOWN").upper()
+        if status not in {"OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND",
+                          "ALREADY_EXISTS", "PERMISSION_DENIED", "UNAUTHENTICATED", "RESOURCE_EXHAUSTED",
+                          "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS"}:
+            status = "UNKNOWN"
+        # Do not use str(exc): SDK exception strings can include whole error bodies.
+        provider_message = getattr(exc, "message", "")
+        message = sanitize_detail(provider_message)[:300] if isinstance(provider_message, str) else ""
+        result.detail = f"{code} {status}" + (f": {message}" if message else "")
+    else:
+        result.detail = type(exc).__name__
+    return result
+
+
+def _classify_error(exc: Exception) -> GeminiError:
+    import httpx
+    from google.genai import errors
+
     timeout_types: tuple[type[Exception], ...] = (TimeoutError, httpx.TimeoutException)
     network_types: tuple[type[Exception], ...] = (httpx.TransportError, ConnectionError)
     # google-genai 3.7 uses httpx2; applications can still inject httpx errors.

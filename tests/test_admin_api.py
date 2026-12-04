@@ -278,3 +278,18 @@ def test_overview_delegates_to_limiter_and_exports_audit_paginate(admin_client, 
     assert admin_client.get("/api/admin/users?page_size=1").json()["total"] == 1
     assert admin_client.get("/api/admin/audit?action=missing").json()["total"] == 0
     assert admin_client.get("/api/admin/users?page=0").status_code == 422
+
+
+def test_overview_includes_redacted_job_diagnostic(admin_client, settings, fake_clock, fake_gemini):
+    from google.genai import errors
+    from app.services.queue import Worker
+
+    key = "AIza" + "aB_123-" * 5
+    fake_gemini.push(errors.APIError(400, {"error": {"status": "INVALID_ARGUMENT", "message": f"Unknown schema field key={key}"}}))
+    response = admin_client.post("/api/admin/test-api", json={"idempotency_key": "diagnostic", "confirm_quota": True})
+    assert response.status_code == 202
+    assert Worker(settings=settings, clock=fake_clock, gemini_client=fake_gemini).run_once()
+    recent = admin_client.get("/api/admin/overview").json()["recent_errors"]
+    assert len(recent) == 1 and recent[0]["error_code"] == "bad_request"
+    assert "400 INVALID_ARGUMENT: Unknown schema field" in recent[0]["error_message"]
+    assert "[REDACTED]" in recent[0]["error_message"] and key not in json.dumps(recent)

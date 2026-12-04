@@ -247,7 +247,10 @@ class RealGeminiClient:
                  images: list[tuple[bytes, str]], refresh: bool) -> GeminiResult: ...
 
 def classify_error(exc: Exception) -> GeminiError: ...
-# GeminiError(kind, message="Gemini request failed.", *, retry_after_seconds=None)
+# GeminiError(kind, message="Gemini request failed.", *, retry_after_seconds=None, detail=None)
+# detail: bounded redacted HTTP code + Google status + message excerpt for APIError;
+# local exceptions expose their class name only. Never serialize str(provider_error),
+# request/response bodies, prompt, image data or structured provider details.
 # kind: rate_rpm/rate_rpd/rate_unknown/server/timeout/bad_request/auth/
 #       model_not_found/safety/empty/truncated/invalid_json
 # Subtypes: GeminiRateLimitError(kind="rate_unknown", *, retry_after_seconds=None),
@@ -818,7 +821,12 @@ start.bat/start.sh enter their own directory, select Python >=3.12, create the
 venv/install requirements, prepare .env/secret, run app.cli migrate, create the
 first admin interactively, then start one Uvicorn process and open the browser.
 The shared app.launcher reads dotenv through Settings, never shell-evaluates it.
-Missing .env is copied from .env.example and startup stops for operator review.
+Missing .env is copied from .env.example and setup continues. Interactive real-mode
+startup without a key uses getpass to request GEMINI_API_KEY or M for mock, then
+atomically persists the selection with restricted file permissions. Non-interactive
+startup without key/mock still exits with a configuration message. Dependencies
+install only when requirements.txt differs from the SHA-256 stamp inside .venv.
+Windows error paths and server exit pause so a double-clicked console stays visible.
 
 tests/test_e2e.py exercises real HTTP/services without cross-module monkeypatches:
 partial uploads/merge/generate/edit/refresh/approve/safe exports/ownership/audit,

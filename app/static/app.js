@@ -24,6 +24,7 @@ function selectionLabel() {
   $('select-all').indeterminate = state.products.some((p) => state.selected.has(p.id)) && !$('select-all').checked;
 }
 function chip(value) { return node('span', statusNames[value] || value, `chip status-${value}`); }
+function jobError(job) { return [job?.error_code, job?.error_message].filter(Boolean).join(' · '); }
 async function patchProduct(product, changes) {
   return api(productUrl(product.id), { method: 'PATCH', body: { expected_updated_at: product.updated_at, ...changes } });
 }
@@ -70,7 +71,11 @@ function renderProducts() {
     const nameCell = node('td'); nameCell.append(inlineField(product, 'sku', 'SKU'), inlineField(product, 'display_name', 'Tên file'));
     const titleCell = node('td'); titleCell.append(node('p', product.current_revision?.title || 'Chưa tạo nội dung', 'table-title'));
     const chips = node('div', null, 'status-chips');
-    if (product.latest_job) chips.append(chip(product.latest_job.state));
+    if (product.latest_job) {
+      const jobChip = chip(product.latest_job.state);
+      if (jobError(product.latest_job)) jobChip.title = jobError(product.latest_job);
+      chips.append(jobChip);
+    }
     if (product.current_revision) chips.append(chip(product.current_revision.approval_state));
     if (product.current_revision?.stale) chips.append(chip('stale'));
     titleCell.append(chips);
@@ -182,7 +187,7 @@ function renderReview() {
   const messages = [];
   (revision?.errors || []).forEach((message) => messages.push(node('p', message, 'error')));
   (revision?.warnings || []).forEach((message) => messages.push(node('p', message, 'warning')));
-  if (product.latest_job?.error_message) messages.push(node('p', product.latest_job.error_message, 'error'));
+  if (jobError(product.latest_job)) messages.push(node('p', jobError(product.latest_job), 'error'));
   $('validation-messages').replaceChildren(...messages);
   const evidence = revision?.visual_evidence;
   const evidenceNodes = [];

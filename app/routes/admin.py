@@ -342,15 +342,21 @@ def get_key(request: Request):
 
 
 def atomic_env_key(path: Path, key: str) -> None:
+    atomic_env_setting(path, "GEMINI_API_KEY", key)
+
+
+def atomic_env_setting(path: Path, name: str, value: str) -> None:
     """dotenv single-quote escaping; preserve every unrelated line byte-for-byte."""
+    if name not in {"GEMINI_API_KEY", "GEMINI_MOCK", "APP_SECRET_KEY"} or any(c in value for c in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid startup setting")
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = path.read_bytes().decode("utf-8") if path.exists() else ""
     newline = "\r\n" if "\r\n" in existing else "\n"
-    escaped = key.replace("\\", "\\\\").replace("'", "\\'")
-    replacement = "GEMINI_API_KEY='" + escaped + "'" + newline
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    replacement = name + "='" + escaped + "'" + newline
     lines, found = [], False
     for binding in parse_stream(StringIO(existing)):
-        if binding.key == "GEMINI_API_KEY":
+        if binding.key == name:
             if not found:
                 lines.append(replacement)
                 found = True
@@ -488,6 +494,6 @@ def overview(request: Request, user: dict[str, Any] = Depends(require_admin)):
     with closing(connect(request.app.state.settings)) as conn:
         counts = {r["state"]: r["n"] for r in conn.execute("SELECT state,count(*) n FROM jobs GROUP BY state")}
         by_user = [dict(r) for r in conn.execute("SELECT u.id user_id,u.username,j.state,count(*) count FROM jobs j JOIN users u ON u.id=j.user_id GROUP BY u.id,j.state ORDER BY u.username,j.state")]
-        # Codes only: provider/freeform messages are never copied into admin summaries.
-        errors = [dict(r) for r in conn.execute("SELECT id,user_id,state,error_code,updated_at FROM jobs WHERE error_code IS NOT NULL ORDER BY updated_at DESC,id LIMIT 20")]
+        # Worker messages contain only bounded, redacted provider diagnostics.
+        errors = [dict(r) for r in conn.execute("SELECT id,user_id,state,error_code,error_message,updated_at FROM jobs WHERE error_code IS NOT NULL ORDER BY updated_at DESC,id LIMIT 20")]
     return {"quota": quota, "queue_counts": counts, "jobs_by_user": by_user, "recent_errors": errors}

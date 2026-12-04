@@ -350,6 +350,20 @@ class Worker:
     def _error(self, job_id: str, attempt_id: str, error: GeminiError) -> None:
         now = self.clock.now_utc()
         timestamp = utcnow(self.clock)
+        messages = {
+            "bad_request": "Google từ chối request", "auth": "Không thể xác thực với Google",
+            "model_not_found": "Google không tìm thấy model", "server": "Google tạm thời gặp lỗi",
+            "timeout": "Request hết thời gian chờ; quota có thể đã được tính",
+            "rate_rpm": "Đã đạt giới hạn request mỗi phút", "rate_rpd": "Đã đạt quota mỗi ngày",
+            "rate_unknown": "Google giới hạn quota", "safety": "Google chặn nội dung vì an toàn",
+            "empty": "Google trả về nội dung trống", "truncated": "Nội dung Google trả về bị cắt",
+            "invalid_json": "Nội dung Google trả về không đúng định dạng",
+        }
+        message = messages[error.kind]
+        if error.detail:
+            message += f": {error.detail}"
+        message = message[:400]
+        logger.warning("Gemini attempt failed (%s, %s)", type(error).__name__, error.kind)
         with tx_immediate(settings=self.settings) as conn:
             job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             conn.execute("UPDATE api_attempts SET result_code=?,error_code=?,finished_at=? WHERE id=?", ("discarded" if job["discard_result"] else "error", error.kind, timestamp, attempt_id))
@@ -393,7 +407,7 @@ class Worker:
                 state = "canceled"
             if state in {"waiting_quota", "retry_wait"}:
                 retry_at = deadline.isoformat(timespec="microseconds")
-            conn.execute("UPDATE jobs SET state=?,error_code=?,error_message=?,retry_at=?,lease_until=NULL,updated_at=?,finished_at=? WHERE id=?", (state, error.kind, "Provider request failed; review the error code before retrying.", retry_at, timestamp, None if retry_at else timestamp, job_id))
+            conn.execute("UPDATE jobs SET state=?,error_code=?,error_message=?,retry_at=?,lease_until=NULL,updated_at=?,finished_at=? WHERE id=?", (state, error.kind, message, retry_at, timestamp, None if retry_at else timestamp, job_id))
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
