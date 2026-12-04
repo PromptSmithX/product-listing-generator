@@ -152,7 +152,7 @@ def _new_revision(conn: sqlite3.Connection, product: Any, request: Request, *, t
                         visual_evidence=Evidence.model_validate(evidence) if evidence else Evidence(product_type=product["product_type"], visible_text="", design_summary=""),
                         needs_review=bool(previous["needs_review"]) if previous else False,
                         warnings=json.loads(previous["warnings_json"]) if previous else [])
-    validated = validate_metadata(metadata, effective)
+    validated = validate_metadata(metadata, effective, product_type=product["product_type"])
     revision_id = str(uuid4())
     number = conn.execute("SELECT COALESCE(MAX(revision_no),0)+1 FROM listing_revisions WHERE product_id=?", (product["id"],)).fetchone()[0]
     conn.execute("""INSERT INTO listing_revisions(id,product_id,revision_no,title,description,tags_json,evidence_json,warnings_json,errors_json,needs_review,stale,approval_state,source,prompt_version_id,profile_snapshot_json,created_at)
@@ -377,7 +377,7 @@ def approve_product(product_id: str, body: ApprovalRequest, request: Request, us
             raise ApiError(409, "stale_revision", "Refresh stale metadata before approval.")
         constraints = ProfileConstraints.model_validate_json(revision["profile_snapshot_json"])
         check = validate_metadata(Metadata(title=revision["title"], description=revision["description"], tags=json.loads(revision["tags_json"]),
-                                          visual_evidence=Evidence(product_type="", visible_text="", design_summary=""), needs_review=bool(revision["needs_review"]), warnings=json.loads(revision["warnings_json"])), constraints)
+                                          visual_evidence=Evidence(product_type="", visible_text="", design_summary=""), needs_review=bool(revision["needs_review"]), warnings=json.loads(revision["warnings_json"])), constraints, product_type=product["product_type"])
         if json.loads(revision["errors_json"]) or check.errors or not revision["description"].strip() or not json.loads(revision["tags_json"]):
             raise ApiError(422, "validation_failed", "Correct listing errors before approval.")
         if (check.warnings or revision["needs_review"]) and not body.acknowledged:

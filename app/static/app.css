@@ -333,7 +333,8 @@ kbd {
 }
 .configuration {
   display:flex;
-  gap:18px;
+  flex-wrap:wrap;
+  gap:14px 18px;
   padding:14px 16px;
   align-items:flex-end;
 }
@@ -701,6 +702,10 @@ tbody tr.reviewing {
   font-size:12px;
   padding:10px;
   min-height:0;
+}
+#review-product-type {
+  font-size:12px;
+  padding:8px 10px;
 }
 .counter {
   display:block;

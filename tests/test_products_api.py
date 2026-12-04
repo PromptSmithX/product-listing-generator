@@ -318,3 +318,48 @@ def test_purged_full_returns_410_thumb_survives_and_refresh_is_blocked(staff_cli
     monkeypatch.setattr("app.routes.products.queue.enqueue_jobs", unexpected_enqueue)
     response = staff_client.post(f'/api/products/{product["id"]}/refresh', json={"revision_id": product["current_revision_id"], "idempotency_key": "purged", "confirm_quota": True})
     assert response.status_code == 422 and response.json()["error"]["code"] == "images_required"
+
+
+def test_patch_product_type_drives_new_job_snapshot_and_cache_key(staff_client, tiny_png, db, fake_gemini):
+    product = upload(staff_client, tiny_png, "shirt.png")
+    assert product["product_type"] == "Auto"
+    patched = staff_client.patch(
+        f'/api/products/{product["id"]}',
+        json={"expected_updated_at": product["updated_at"], "product_type": "áo"},
+    )
+    assert patched.status_code == 200, patched.text
+    updated = patched.json()
+    assert updated["product_type"] == "áo"
+
+    job_resp = staff_client.post(
+        "/api/jobs",
+        json={"product_ids": [updated["id"]], "mode": "generate_all", "idempotency_key": uuid4().hex, "confirm_quota": True},
+    )
+    assert job_resp.status_code == 202, job_resp.text
+    job = job_resp.json()["items"][0]
+    snapshot = json.loads(db.execute("SELECT input_snapshot_json FROM jobs WHERE id=?", (job["id"],)).fetchone()[0])
+    assert snapshot["task_data"]["product_type"] == "áo"
+    assert "task_data.product_type" in snapshot["prompt"]["system_prompt"]
+    assert fake_gemini.calls == []
+
+    # Cancel pending job, save a revision, then patch product_type again -> stale copy + distinct cache key.
+    assert staff_client.post(f'/api/jobs/{job["id"]}/cancel', json={}).status_code == 200
+    with_rev = save(staff_client, updated)
+    patched2 = staff_client.patch(
+        f'/api/products/{with_rev["id"]}',
+        json={"expected_updated_at": with_rev["updated_at"], "product_type": "Hoodie"},
+    )
+    assert patched2.status_code == 200
+    updated2 = patched2.json()
+    assert updated2["product_type"] == "Hoodie"
+    assert updated2["current_revision"]["stale"] is True
+
+    job_resp2 = staff_client.post(
+        "/api/jobs",
+        json={"product_ids": [updated2["id"]], "mode": "generate_all", "idempotency_key": uuid4().hex, "confirm_quota": True},
+    )
+    assert job_resp2.status_code == 202
+    job2 = job_resp2.json()["items"][0]
+    snapshot2 = json.loads(db.execute("SELECT input_snapshot_json FROM jobs WHERE id=?", (job2["id"],)).fetchone()[0])
+    assert snapshot2["task_data"]["product_type"] == "Hoodie"
+    assert snapshot2["cache_key"] != snapshot["cache_key"]

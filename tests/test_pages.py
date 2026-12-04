@@ -47,3 +47,33 @@ def test_static_files_are_local(client):
         response = client.get("/static/" + path)
         assert response.status_code == 200
         assert "script-src 'self'" in response.headers["content-security-policy"]
+
+
+def test_workspace_exposes_apply_button_product_type_datalist_inline_and_generate_dialog(staff_client):
+    import re
+
+    html = staff_client.get("/").text
+    config_match = re.search(r'<div class="configuration">(.*?)</div>', html, re.S)
+    assert config_match
+    config_html = config_match.group(1)
+    assert 'id="apply-settings"' in config_html
+    details_match = re.search(r'<details class="facts-details">.*?</details>', config_html, re.S)
+    assert details_match
+    assert 'id="apply-settings"' not in details_match.group(0)
+
+    assert 'id="product-type-options"' in html
+    for suggestion in ("T-Shirt", "Sweatshirt", "Hoodie", "Tank Top", "Mug", "Poster", "Canvas", "Tote Bag", "Phone Case", "Sticker"):
+        assert f'value="{suggestion}"' in html
+    assert 'id="product-type" list="product-type-options"' in html
+    assert 'id="review-product-type" list="product-type-options"' in html
+    assert "<th>Loại sản phẩm</th>" in html
+    assert 'id="generate-dialog"' in html
+    assert 'id="generate-settings-summary"' in html
+    assert 'id="generate-apply-settings" type="checkbox" checked' in html
+
+    app_js = staff_client.get("/static/app.js").text
+    assert "inlineField(product, 'product_type'" in app_js
+    assert "review-product-type" in app_js
+    assert "confirmGenerate(" in app_js
+    assert "Áp dụng thiết lập đang chọn cho" in app_js
+    assert "patchProduct(product, toolbar)" in app_js
