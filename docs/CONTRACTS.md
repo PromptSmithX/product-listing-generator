@@ -1,7 +1,7 @@
 # Shared implementation contracts
 
 The integrated app implements configuration, DB/migrations, clock, local identity,
-content services, a persistent quota-controlled worker, HTTP/UI and administration.
+content services, a persistent quota-controlled worker and a single staff screen.
 This document records the final service and HTTP boundaries. Historical T1/T2/T3/T4
 completion notes below describe the original implementation stages.
 
@@ -11,7 +11,7 @@ completion notes below describe the original implementation stages.
 | --- | --- |
 | T2 engine | `services/gemini.py` (RealGeminiClient/classify_error; preserve protocol, result, errors and fake), `services/rate_limiter.py`, `services/queue.py`, `services/cache.py`, `routes/jobs.py`, `routes/quota.py` |
 | T3 content | `services/images.py`, `services/validation.py`, `services/prompts.py`, `services/export.py`, `routes/products.py`, `routes/exports.py` |
-| T4 UI/admin | `templates/`, `static/`, `routes/pages.py`, `routes/admin.py` |
+| T4 UI/admin | `templates/`, `static/`, `routes/pages.py`, `routes/keys.py` |
 | Shared foundation | `config.py`, `db.py`, `clock.py`, `models.py`, `auth.py`, `main.py`, `cli.py`, `routes/auth.py`, migrations, prompt seed files, base tests |
 
 All Python paths above are relative to `app/`. Workers may append uniquely named
@@ -137,12 +137,44 @@ Startup failures log sanitized exception messages and source locations before th
 dialog, excluding Pydantic settings inputs, traceback source lines and locals.
 Configured secrets and credential patterns are redacted from the diagnostic file.
 
-All templates load static/desktop.js. Window drag events show a pointer-transparent
-overlay; only .txt drops call /api/admin/apikeys/ingest using file.text(). Mixed
-image/text drops still upload images in the image zone. The toast is
-“Đã thêm N key, bỏ qua M key trùng, K dòng không hợp lệ”. A header badge counts
-ready keys, turns red at zero with a visible key-drop hint, and refreshes after
-ingest and quota polling. Admin user management and logout UI are absent.
+The only HTML page is `/`; `/admin` and all `/api/admin/*` routes return 404
+(with a valid launch token for unsafe requests). Header contains the Vietnamese
+app name and optional MOCK badge. The three cards cover key files, image uploads
+and explicit generation. No quota counters, profile/language selectors, approval
+workflow, editor, filters, admin navigation or advanced dialogs remain.
+
+`desktop.js` retains capture-phase window `.txt` drop ingestion through
+`POST /api/keys/ingest`. File picker and drop share `ingestKeyFiles`. Mixed drops
+continue to the image zone; text-only drops stop propagation. The overlay ignores
+pointer events. The key card shows total pool membership, masked suffixes and
+friendly states; zero keys shows a red hint. Mock with no configured keys retains
+the engine's synthetic `key:mock` entry.
+
+Images/folders are selected or dropped into the image card; directory entries
+are traversed recursively, including repeated `readEntries` chunks. Each image
+becomes one product. Selection limit and per-request chunk limit remain distinct.
+The single product-type input defaults to Auto and applies to upload and all
+eligible products at generation time. UI sends `profile_id=general-en` and
+`language=en-US` explicitly. Generate fetches every page and selects products with
+missing/incomplete/stale/error content or failed/interrupted/canceled latest jobs,
+excluding active jobs. It applies changed type/profile/language with optimistic
+PATCH, then enqueues in groups of at most 100 without a quota dialog. Completed
+products are skipped; per-card retry uses the same selection rules. Generation
+is never triggered by polling or upload. Progress uses the current batch product
+IDs; cards show Đang chờ / Đang tạo / Xong / Lỗi, field copy, retry and deletion.
+Cards are shown in groups of 20 with Xem thêm; actions always span all products.
+
+Desktop sets `app.state.desktop=True` before serving; templates render the flag
+as `data-desktop`. Excel requests include all revisions via
+`filters.include_drafts=true`, no selected-ID filter and `format=xlsx`. Desktop
+also sets `save_local=true`: the server writes its normal DATA_DIR/exports copy
+and copies it into `user_dir()/exports/noi-dung-san-pham-YYYYMMDD-HHMMSS.xlsx`, returning `saved_path` for
+a persistent visible confirmation and a Mở thư mục button. Local time is used;
+exclusive file creation adds -2, -3, etc. on collisions, including concurrent
+exports, so existing staff files are never overwritten. This path avoids WebView2 blob/anchor download
+support entirely. Browser debug uses the ordinary attachment download endpoint.
+Local copy failure returns 500 export_save_failed; the original stored export
+remains available. No JS bridge or client-provided filesystem path is used.
 
 ## Storage and state semantics
 
@@ -250,12 +282,11 @@ counter table is needed. Existing rows survive restarts and image retention.
 Seed app_settings: queue_paused=false, per_user_daily_cap=null, retention_days=30,
 auto_resume_after_reset=true, external_used_adjustment={}, circuit_open=false.
 T2 may persist backoff_until, consecutive_errors and last_dispatched_user_id as
-additional app_settings keys; use JSON values, never API keys. T4 settings API
-combines validated Settings quota fields with those runtime rows. Runtime edits
-must affect the same app.state.settings instance used by the worker, validate a
-replacement Settings before applying; persisted APP_RPM/APP_RPD override defaults
-at worker startup without exceeding provider quotas. Record all administrative
-mutations in audit_logs.sanitized_details_json (no passwords or key values).
+additional app_settings keys; use JSON values, never API keys. Legacy runtime rows
+are preserved for existing databases; there are no HTTP settings mutations.
+Advanced launch configuration is kept in `.env`. Engine runtime state, immutable
+prompt/profile versions, job snapshots and schema remain unchanged. Key mutations
+continue to write sanitized audit entries with opaque IDs only.
 
 ## Service signatures (authoritative)
 
@@ -381,7 +412,7 @@ def start_worker(*, settings: Settings, clock: Clock, pool: KeyPool | None = Non
 # CIRCUIT_ERROR_THRESHOLD (3) * enabled key count, only after every enabled key
 # has returned rate_unknown during that streak. Temporarily blocked keys remain
 # in this denominator; disabled keys are excluded. Success or any other error
-# resets consecutive_errors and rate_unknown_keys. Admin circuit reset also
+# resets consecutive_errors and rate_unknown_keys. An internal circuit reset also
 # restarts the streak because consecutive_errors=0 discards previous coverage.
 # Safety no retry; parse/truncated at most one controlled retry.
 # Once/day retention purge must spare in-flight jobs and current quota audit rows.
@@ -607,7 +638,7 @@ POST `/api/jobs` request (max 100 unique product IDs; all validated before enque
 ```json
 {"product_ids":["uuid"],"mode":"generate_all","idempotency_key":"client-uuid","force":false,"confirm_quota":false}
 ```
-mode generate_all/refresh_from_title only; test_api is admin route. Optional force
+mode generate_all/refresh_from_title only; test_api remains an internal engine mode without an HTTP enqueue route. Optional force
 false, confirm_quota false. force requires confirm_quota=true. A refresh also
 requires confirm_quota=true. 202 response `{"items":[Job],"accepted":1}` where
 accepted is number of returned jobs, including replays/cache/active dedup. A batch
@@ -617,7 +648,7 @@ IDs => 404; an unsupported/empty selection => 422. Snapshot only on first creati
 
 GET `/api/jobs`: pagination plus optional `state`, `product_id`, `owner_id` (admin
 only) => Job list envelope. Staff results always scope user_id. GET
-`/api/jobs/{id}` => Job (useful for admin Test API polling).
+`/api/jobs/{id}` => Job.
 POST `/api/jobs/{id}/cancel` with `{}` => 200 Job. POST
 `/api/jobs/{id}/retry` with `{"confirm_quota":true}` => 200 Job.
 Terminal cancellation can return the unchanged Job. Retry errors 409 for consumed
@@ -659,7 +690,8 @@ CSV/XLSX, array for JSON/preview. No host paths, prompt text or keys.
 | Method/path | Request | Success response |
 | --- | --- | --- |
 | POST /api/exports/preview | ExportFilters | 200 `{"columns":["sku","image_filename","title","description","tags","marketplace","language","status","created_by","updated_at","warnings"],"rows":[ExportRow],"row_count":0,"include_drafts":false}` |
-| POST /api/exports | `{"format":"csv","filters":ExportFilters}` | 201 Export |
+| POST /api/exports | `{"format":"xlsx","filters":ExportFilters,"save_local":false}` | 201 Export, plus saved_path when save_local=true |
+| POST /api/exports/open-folder | `{}` only; launch token required | `{"ok":true}`; os.startfile of fixed user_dir()/exports on Windows, no-op elsewhere |
 | GET /api/exports | pagination, optional owner_id admin filter | Export list envelope |
 | GET /api/exports/{id}/download | none | file bytes; local access across historical owners, attachment filename |
 
@@ -671,91 +703,45 @@ the column keys, tags/warnings arrays, all other values strings. `Export`:
 Filename is generated basename relative to DATA_DIR/exports, never client-supplied.
 Empty eligible export => 422 empty_export. Download absent/purged/foreign => 404.
 CSV BOM/quote all and formula protection; XLSX explicit text; JSON tags array.
+`save_local` is optional (default false), uses the app directory rather than cwd
+and accepts no destination input. The open-folder endpoint likewise accepts no
+path or other body fields, creates only the fixed exports directory if needed
+and returns export_folder_failed on an OS error. The staff UI always includes drafts.
 
-## Administration and HTML (T4)
+## Key management and HTML (T10)
 
-Every /api/admin route uses Depends(require_admin). All mutations audit actor ID,
-action and safe entity/details. Never return password hashes or stored key values.
+Every key mutation needs the launch token. Responses are no-store and never
+contain raw key values. Existing pool ingest/list/delete/reset/replacement
+behavior moved out of admin; atomic env writes and restrictive ACLs live in
+`services/env_file.py`, shared by launcher and KeyPool.
 
-GET `/api/admin/settings` => exactly:
-```json
-{"provider_rpm":15,"provider_rpd":500,"app_rpm":12,"app_rpd":480,"gemini_tpm_limit":null,"per_user_daily_cap":null,"retention_days":30,"auto_resume_after_reset":true,"external_used_adjustment":{},"model":"gemini-3.1-flash-lite","mock":false}
-```
-PATCH same path accepts any subset of app_rpm, app_rpd, gemini_tpm_limit,
-per_user_daily_cap, retention_days, auto_resume_after_reset,
-external_used_adjustment. It returns full settings shape. Provider limits/model
-are read-only (reject extras, not ignore); app caps <= provider, positive numeric
-limits; per_user_daily_cap null disables or 1..app_rpd. retention_days null disables
-purge, otherwise positive int. TPM null means unknown. External adjustment merges
-date->nonnegative int, cannot decrease existing values; malformed dates rejected.
-Persist validated runtime rows, apply to worker settings, audit without keys.
+| Method/path | Request | Response |
+| --- | --- | --- |
+| GET /api/keys | none | KeyStatus |
+| PUT /api/keys | `{"keys":["raw key"]}` | KeyStatus |
+| POST /api/keys/ingest | `{"text":"key lines"}` | `{"added":1,"duplicates":0,"invalid":0,"total":1}` |
+| DELETE /api/keys/{key_id} | none | KeyStatus |
+| POST /api/keys/{key_id}/reset | `{}` | KeyStatus |
 
-POST `/api/admin/queue/pause` with `{}` =>
-`{"queue_paused":true,"circuit_open":false}`. POST
-`/api/admin/queue/resume` with optional `{"reset_circuit":true}` (default false)
-=> `{"queue_paused":false,"circuit_open":false}`; actual circuit remains true if
-not explicitly reset. Resume never bypasses rate limits/backoff/provider quota.
-POST `/api/admin/test-api` with
-`{"idempotency_key":"client-uuid","confirm_quota":true}` => 202
-`{"job":Job}`; enqueue a productless test job with a small fixed server-owned
-task, reserve through T2, consume one attempt even on failure. No live ping on
-opening admin page; poll /api/jobs/{id}. Replays return existing test job.
+KeyStatus is `{keys:[{id,last4,state,used_today,blocked_until,daily_exhausted}],
+count,all_daily_exhausted}`. State is ready/blocked/disabled; UI maps to Sẵn sàng /
+Tạm hết lượt / Lỗi key. Daily exhaustion includes local per-key allowance,
+legacy external adjustment on the first key and a provider block until the next
+Pacific reset. `all_daily_exhausted` is true when at least one enabled key exists
+and all enabled keys have exhausted their daily allowance. Temporarily blocked
+keys alone do not trigger the daily-reset message. The unchanged worker resumes
+waiting_quota after reset or when a newly ingested key has allowance.
 
-GET `/api/admin/presets` => `{"items":[Profile]}` including inactive versions.
-POST same path with `{"id":"general-en","name":"General Ecommerce","language":"en-US","constraints":ProfileConstraints,"prompt_version_id":"general-en-v1"}`
-=> 201 Profile. For existing id allocate next version and deactivate old; for new
-id start v1. Reject constraints identity/language inconsistent with outer fields;
-missing prompt/conflict =>422. Never mutate snapshots/old profile rows.
+Keys accept commas/newlines, comments and deduplication, never touch Google on
+ingest, and persist through the shared atomic writer. Missing key ID is 404;
+invalid key 422; write failure 500 key_write_failed without filesystem details.
+The key picker accepts .txt and enforces the same 1 MB cap as window drop.
 
-GET `/api/admin/prompts` with optional `preset_id` =>
-`{"items":[PromptVersion]}` newest version first. PromptVersion exactly:
-```json
-{"id":"uuid","preset_id":"general-en","version":2,"base_version":"sha256","text":"business text","hash":"sha256","created_by":"uuid or null","created_at":"2026-12-04T00:00:00.000000+00:00"}
-```
-created_by is actual string/null. POST `/api/admin/prompts` accepts
-`{"preset_id":"general-en","text":"business text"}` => 201 PromptVersion;
-validate nonempty <=100000 chars, allowed templates/conflicts; save immutable
-version. UI reads a selected .txt/.md as text and uses same JSON endpoint (no
-unnecessary alternate upload API). POST `/api/admin/prompts/preview` accepts
-`{"text":"business text","profile_id":"general-en","profile_version":1}` =>
-`{"composed_prompt":"base + substituted business","errors":[],"base_version":"sha256"}`
-(200 even with conflict errors for UI preview; saving conflicts returns 422).
-POST `/api/admin/prompts/{id}/rollback` with `{}` => 201 new PromptVersion with
-old text, next version, same preset; never decrement/rewrite old versions.
-Saving/rollback creates prompt history; activating it requires a new profile
-version referencing that prompt (explicit POST /admin/presets), no silent changes
-to the active profile from a preview/save operation. Test the active preset via
-/admin/test-api only after explicit quota confirmation.
-
-GET `/api/admin/apikey` =>
-`{"keys":[{"id":"key:0123456789ab","last4":"abcd","state":"ready","used_today":0,"blocked_until":null}],"count":1}`.
-State is ready/blocked/disabled; blocked_until is UTC ISO or null. Synthetic mock
-counts as one exposed key. No configured real keys => keys=[], count=0.
-PUT same path with `{"keys":["server-key-at-least-20-chars", "another-server-key-20-chars"]}`
-replaces all keys (empty array clears them), returns the GET shape. No pause or
-running-job precondition. Invalid token => 422 invalid_key; write failure => 500
-key_write_failed. POST `/api/admin/apikeys/ingest` with `{"text":"one key per line"}`
-returns `{"added":1,"duplicates":0,"invalid":0,"total":1}`; total is the number of
-configured keys, excluding the synthetic mock. DELETE `/api/admin/apikeys/{key_id}`
-removes one key and POST `/api/admin/apikeys/{key_id}/reset` clears its state; both
-return the GET shape, unknown id => 404 key_not_found. All require admin+CSRF.
-Mutations are audited as apikey.replace/ingest/delete/reset with key ids only;
-no raw keys or last4 in audit. Writes preserve unrelated dotenv lines and atomically
-set GEMINI_API_KEYS plus an empty GEMINI_API_KEY with restrictive OS access.
-
-GET `/api/admin/audit` pagination + optional `actor_id`, `action` => envelope of:
-```json
-{"id":"uuid","actor_id":"uuid or null","action":"user.create","entity_id":"uuid or null","details":{},"created_at":"2026-12-04T00:00:00.000000+00:00"}
-```
-actor_id/entity_id actual string/null, details decoded sanitized_details_json.
-Admin export history uses GET /api/exports?owner_id=...; admin jobs/quotas reuse
-the T2 endpoints above. Do not create a second quota counting path in admin.
-
-HTML GET `/` (workspace) and `/admin` both work without cookies. /login is removed.
-UI gets its launch token from the base template meta or /api/auth/me and loads
-/api/profiles for active choices. Local polling
-at 2.5 seconds hits /api/products, /api/jobs and /api/quota only. External JS/CSS
-under /static, no inline handlers/scripts/styles/CDN; CSP is enforced by T1.
+`/admin`, admin HTML/JS, forbidden HTML, overrides.js and shell.js are removed.
+Settings, presets, prompts, pause/resume/circuit, test-api, audit, overview and
+admin export-history endpoints are removed. Retained product/revision/export
+service APIs still support historical data and existing integrations; those
+advanced operations have no staff controls. No DB migration is introduced.
 
 ## Validation evidence and implementation notes
 
@@ -831,7 +817,7 @@ app/routes/products.py
 app/routes/jobs.py
 app/routes/quota.py
 app/routes/exports.py
-app/routes/admin.py
+app/routes/keys.py
 app/routes/pages.py
 app/services/gemini.py
 app/services/rate_limiter.py
@@ -895,7 +881,7 @@ like /api/jobs; input snapshots, business/system prompts and raw provider text
 never appear in staff responses. Test API maps its task builder input to the
 supported generate_all content mode and sends one generated tiny PNG through the
 same worker/limiter. API-key changes atomically swap the shared app.state.key_pool;
-in-flight requests retain their client. Runtime quota edits affect that limiter immediately.
+in-flight requests retain their client. T10 removes the HTTP runtime quota editor.
 
 WORKER_CONCURRENCY accepts dotenv string "1" and still rejects other concurrency
 values. The request security middleware contains unexpected exceptions before

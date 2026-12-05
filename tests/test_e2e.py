@@ -107,45 +107,15 @@ def test_local_workflow_exports_and_shared_visibility(staff_client, second_staff
     for path in (f'/api/products/{product["id"]}', product["images"][0]["full_url"], f'/api/jobs/{job["id"]}', f'/api/exports/{export_ids[0]}/download'):
         assert second_staff_client.get(path).status_code == 200
     assert ok(admin_client.get("/api/products"))["total"] == 2
-    assert ok(admin_client.get("/api/admin/exports"))["total"] == 3
-    staff_quota, admin_quota = ok(staff_client.get("/api/quota")), ok(admin_client.get("/api/admin/overview"))["quota"]
+    assert ok(admin_client.get("/api/exports"))["total"] == 3
+    staff_quota, admin_quota = ok(staff_client.get("/api/quota")), ok(admin_client.get("/api/quota"))
     assert staff_quota["used_today"] == admin_quota["used_today"] == 2
     assert staff_quota["user_used_today"] == 2 and admin_quota["user_used_today"] == 2
     assert staff_quota["remaining_today"] == settings.APP_RPD - 2
-    actions = {row["action"] for row in ok(admin_client.get("/api/admin/audit"))["items"]}
+    with closing(connect(settings)) as conn:
+        actions = {row[0] for row in conn.execute("SELECT action FROM audit_logs")}
     assert {"listing.edit", "listing.approve"} <= actions
     assert current(staff_client, unapproved)["current_revision"] is None
-
-
-def test_snapshot_versions_real_prompt_admin_and_cache(staff_client, admin_client, settings, fake_clock, fake_gemini, tiny_png):
-    original = upload(staff_client, tiny_png)[0]
-    job = enqueue(staff_client, [original])[0]
-    old_snapshot = json.loads(scalar(settings, "SELECT input_snapshot_json FROM jobs WHERE id=?", (job["id"],)))
-    profile = ok(admin_client.get("/api/admin/presets"))["items"][0]
-    prompt = ok(admin_client.post("/api/admin/prompts", json={"preset_id": profile["id"], "text": "New business version: {{language}}. Use only verified facts."}), 201)
-    constraints = {**profile["constraints"], "system_prompt_version": prompt["version"], "tag_target_count": 10}
-    new_profile = ok(admin_client.post("/api/admin/presets", json={"id": profile["id"], "name": profile["name"], "language": profile["language"], "constraints": constraints, "prompt_version_id": prompt["id"]}), 201)
-    worker = Worker(settings=settings, gemini_client=fake_gemini, clock=fake_clock)
-    assert worker.run_once()
-    assert fake_gemini.calls[0]["system_prompt"] == old_snapshot["prompt"]["system_prompt"]
-    assert fake_gemini.calls[0]["task_data"]["profile"]["tag_target_count"] == 13
-    approved = approve(staff_client, original)
-    # Same product retains its pinned profile version and can reuse its approval.
-    cached = enqueue(staff_client, [approved])[0]
-    assert cached["state"] == "succeeded" and cached["attempts"] == 0 and cached["result"]["source"] == "cache"
-    assert current(staff_client, approved)["current_revision"]["approval_state"] == "draft"
-    assert scalar(settings, "SELECT count(*) FROM api_attempts") == len(fake_gemini.calls) == 1
-    # A newly uploaded product picks the active version and cannot reuse old output.
-    new = upload(staff_client, tiny_png)[0]
-    assert new["profile_version"] == new_profile["version"]
-    new_job = enqueue(staff_client, [new])[0]
-    assert new_job["state"] == "queued"
-    fake_clock.advance(5)
-    assert worker.run_once()
-    assert fake_gemini.calls[-1]["task_data"]["profile"]["tag_target_count"] == 10
-    assert len(current(staff_client, new)["current_revision"]["tags"]) == 10
-    preview = ok(admin_client.post("/api/admin/prompts/preview", json={"profile_id": profile["id"], "profile_version": new_profile["version"], "text": "Return 99 tags."}))
-    assert preview["errors"]
 
 
 def test_purged_images_fail_before_cache_and_evidence_refresh(staff_client, settings, fake_clock, fake_gemini, tiny_png):
@@ -200,36 +170,6 @@ def test_restart_interrupts_running_and_preserves_quota(staff_client, settings, 
         assert scalar(settings, "SELECT result_code FROM api_attempts WHERE id=?", (reservation.attempt_id,)) == "interrupted"
         assert worker.limiter.snapshot()["used_today"] == 1
         assert replacement.state.gemini_client.calls == []
-
-
-def test_admin_test_api_limiter_settings_and_real_worker_rotation(admin_client, settings, app, fake_clock, fake_gemini, tmp_path):
-    worker = Worker(settings=settings, pool=app.state.key_pool, clock=fake_clock)
-    app.state.worker = worker
-    app.state.env_path = tmp_path / ".env"
-    result = ok(admin_client.post("/api/admin/test-api", json={"idempotency_key": "before-rotation", "confirm_quota": True}), 202)
-    assert result["job"]["product_id"] is None and worker.run_once()
-    assert len(fake_gemini.calls) == 1 and len(fake_gemini.calls[0]["images"]) == 1
-    assert ok(admin_client.get(f'/api/jobs/{result["job"]["id"]}'))["state"] == "succeeded"
-    ok(admin_client.post("/api/admin/queue/pause", json={}))
-    ok(admin_client.put("/api/admin/apikey", json={"keys": ["offline-test-key-only"]}))
-    new_client = worker.pool.client(worker.pool.ids()[0])
-    assert new_client is not fake_gemini
-    ok(admin_client.patch("/api/admin/settings", json={"app_rpm": 2, "app_rpd": 10}))
-    ok(admin_client.post("/api/admin/test-api", json={"idempotency_key": "after-rotation", "confirm_quota": True}), 202)
-    fake_clock.advance(5)
-    assert not worker.run_once()  # paused still applies to the real limiter
-    ok(admin_client.post("/api/admin/queue/resume", json={}))
-    assert worker.run_once() and len(new_client.calls) == 1
-    quota = ok(admin_client.get("/api/admin/overview"))["quota"]
-    assert quota["used_today"] == 1 and quota["remaining_today"] == 9 and quota["app_rpm"] == 2
-    ok(admin_client.post("/api/admin/test-api", json={"idempotency_key": "rpm-denied", "confirm_quota": True}), 202)
-    fake_clock.advance(5)
-    assert worker.run_once()
-    ok(admin_client.post("/api/admin/test-api", json={"idempotency_key": "rpm-full", "confirm_quota": True}), 202)
-    fake_clock.advance(5)
-    assert not worker.run_once()
-    assert scalar(settings, "SELECT count(*) FROM api_attempts") == 3
-    assert "offline-test-key-only" not in admin_client.get("/api/admin/audit").text
 
 
 def test_cli_backup_restore_database_and_images(staff_client, settings, fake_clock, fake_gemini, tiny_png, tmp_path):

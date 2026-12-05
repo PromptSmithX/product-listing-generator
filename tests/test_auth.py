@@ -18,7 +18,7 @@ def test_local_user_without_cookie_and_idempotent_startup(client, settings):
     with closing(connect(settings)) as conn:
         assert conn.execute("SELECT count(*) FROM users WHERE username='local'").fetchone()[0] == 1
         assert conn.execute('SELECT count(*) FROM sessions').fetchone()[0] == 0
-    for path in ('/', '/admin', '/api/products', '/api/jobs', '/api/exports', '/api/quota', '/api/profiles', '/api/admin/settings', '/api/admin/overview'):
+    for path in ('/', '/api/products', '/api/jobs', '/api/exports', '/api/quota', '/api/profiles', '/api/keys'):
         assert client.get(path).status_code == 200, path
     token = me.json()['csrf_token']
     for path in ('/login', '/api/auth/login', '/api/auth/logout'):

@@ -1,8 +1,11 @@
 """Approved-current listing selection and safe portable exports."""
 import csv
 import json
+import os
+import shutil
 from contextlib import closing
 from io import BytesIO, StringIO
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -13,10 +16,59 @@ from app.clock import Clock
 from app.config import Settings
 from app.db import connect, tx_immediate
 from app.models import utcnow
+from app.paths import user_dir
 from app.services.images import safe_data_path
 
 ExportFormat = Literal["csv", "xlsx", "json"]
 COLUMNS = ["sku", "image_filename", "title", "description", "tags", "marketplace", "language", "status", "created_by", "updated_at", "warnings"]
+
+
+def local_exports_dir() -> Path:
+    return user_dir() / "exports"
+
+
+def open_local_exports() -> None:
+    """Open only the app's fixed export directory, without accepting a path."""
+    if os.name != "nt":
+        return
+    try:
+        directory = local_exports_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(directory.resolve()))
+    except OSError:
+        raise ApiError(500, "export_folder_failed", "Không mở được thư mục. Hãy mở thư mục exports cạnh ứng dụng.") from None
+
+
+def save_local_export(result: dict[str, Any], *, settings: Settings, clock: Clock) -> Path:
+    """Desktop download fallback: copy a server-created file beside the app."""
+    filename = result["filename"]
+    if filename != f'{result["id"]}.{result["format"]}':
+        raise ApiError(404, "export_not_found", "Không tìm thấy file Excel.")
+    source = safe_data_path("exports/" + filename, settings=settings)
+    try:
+        directory = local_exports_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        stem = "noi-dung-san-pham-" + clock.now_utc().astimezone().strftime("%Y%m%d-%H%M%S")
+        suffix = 1
+        with source.open("rb") as original:
+            while True:
+                name = stem + (f"-{suffix}" if suffix > 1 else "") + "." + result["format"]
+                destination = directory / name
+                try:
+                    target = destination.open("xb")
+                except FileExistsError:
+                    suffix += 1
+                    continue
+                break
+            try:
+                with target:
+                    shutil.copyfileobj(original, target)
+            except OSError:
+                destination.unlink(missing_ok=True)
+                raise
+    except OSError:
+        raise ApiError(500, "export_save_failed", "Không lưu được file. Kiểm tra quyền ghi thư mục ứng dụng rồi thử lại.") from None
+    return destination.resolve()
 
 
 class ExportRow(dict):

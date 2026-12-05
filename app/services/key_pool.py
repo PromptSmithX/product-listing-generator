@@ -110,7 +110,7 @@ class KeyPool:
             self._swap(keys)
             clients, raw = self._clients, self._raw
             self._clients, self._raw = old_clients, old_raw
-            from app.routes.admin import atomic_env_setting
+            from app.services.env_file import atomic_env_setting
             atomic_env_setting(self.env_path, "GEMINI_API_KEYS", ",".join(keys), additional={"GEMINI_API_KEY": ""})
             self._clear_states(clients if reset_ids is None else reset_ids, disabled_only=True, active_ids=clients)
             self.settings.GEMINI_API_KEYS = SecretStr(",".join(keys))

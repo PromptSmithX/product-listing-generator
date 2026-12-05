@@ -68,6 +68,7 @@ def run_desktop(settings: Settings, *, dev: bool = False, port: int | None = Non
         selected_port = sock.getsockname()[1]
         settings.APP_PORT = selected_port
         app = create_app(settings=settings, worker_lock=lock)
+        app.state.desktop = True
         config = uvicorn.Config(app, host="127.0.0.1", port=selected_port,
                                 log_level="debug" if dev else "warning", access_log=False,
                                 log_config=None)
