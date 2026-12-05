@@ -88,7 +88,21 @@ async function settings() {
 }
 async function apikey() {
   const result = await adminApi('apikey');
-  $('apikey-status').textContent = result.configured ? `Đã cấu hình${result.last_four ? ` · kết thúc bằng ${result.last_four}` : ''}` : 'Chưa cấu hình API key';
+  $('apikey-status').textContent = `Đã cấu hình ${result.count} key · quota áp dụng riêng cho từng key`;
+  const labels = { ready: 'Sẵn sàng', blocked: 'Đang chờ', disabled: 'Đã vô hiệu hóa' };
+  const list = $('apikey-list'); list.replaceChildren();
+  result.keys.forEach(key => {
+    const row = node('div');
+    row.append(node('p', `••••${key.last4 || 'MOCK'} · ${labels[key.state] || key.state} · hôm nay: ${key.used_today}${key.blocked_until ? ` · chờ đến ${new Date(key.blocked_until).toLocaleString('vi-VN')}` : ''}`));
+    const reset = node('button', 'Đặt lại trạng thái'); reset.type = 'button';
+    reset.addEventListener('click', () => run(async () => { await mutation(`apikeys/${encodeURIComponent(key.id)}/reset`, {}); await apikey(); }));
+    const remove = node('button', 'Xóa key'); remove.type = 'button';
+    remove.addEventListener('click', () => run(async () => {
+      if (!(await confirmAction('Xóa key?', `Xóa key kết thúc bằng ${key.last4 || 'MOCK'} khỏi máy chủ?`))) return;
+      await mutation(`apikeys/${encodeURIComponent(key.id)}`, undefined, 'DELETE'); await apikey();
+    }));
+    row.append(reset, remove); list.append(row);
+  });
 }
 async function exportsHistory() {
   const data = await adminApi(`exports?page=${state.exportsPage}`);
@@ -202,12 +216,13 @@ async function initialize() {
     await settings(); tell('Đã ghi nhận điều chỉnh quota.');
   });
   form('apikey-form', async () => {
-    if (!(await confirmAction('Cập nhật API key?', 'Key mới thay thế key trên máy chủ. Queue phải tạm dừng và không có request đang chạy.'))) return;
-    try { await mutation('apikey', { api_key: $('new-apikey').value }, 'PUT'); await apikey(); tell('Đã cập nhật key và khởi tạo lại client.'); }
-    finally { $('new-apikey').value = ''; }
+    try {
+      const result = await mutation('apikeys/ingest', { text: $('new-apikey').value });
+      await apikey(); tell(`Đã thêm ${result.added} key · trùng: ${result.duplicates} · không hợp lệ: ${result.invalid} · tổng: ${result.total}`);
+    } finally { $('new-apikey').value = ''; }
   });
   bind('test-api', async () => busy($('test-api'), async () => {
-    if (!(await confirmAction('Test API?', 'Một request kiểm thử qua limiter. Request tính quota ngay cả khi thất bại.', 'Test · 1 request'))) return;
+    if (!(await confirmAction('Test API?', 'Kiểm thử qua limiter; key lỗi có thể được thay bằng key khác. Mỗi lượt gọi đều tính quota.', 'Test API'))) return;
     const result = await mutation('test-api', { idempotency_key: crypto.randomUUID(), confirm_quota: true });
     state.testJob = result.job.id; $('test-api-result').textContent = `Đã xếp hàng · ${result.job.state}`;
   }));

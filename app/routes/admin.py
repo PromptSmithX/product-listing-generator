@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from dotenv.parser import parse_stream
-from pydantic import Field, SecretStr, ValidationError
+from pydantic import Field, ValidationError
 
 from app.auth import ApiError, create_user, hash_password, public_user, require_admin
 from app.config import ROOT_DIR, Settings
@@ -80,7 +80,11 @@ class PromptPreview(StrictModel):
 
 
 class KeyUpdate(StrictModel):
-    api_key: str = Field(min_length=1, max_length=4096, repr=False)
+    keys: list[str] = Field(max_length=1000, repr=False)
+
+
+class KeyIngest(StrictModel):
+    text: str = Field(max_length=1000000, repr=False)
 
 
 class ResumeRequest(StrictModel):
@@ -331,41 +335,44 @@ def rollback_prompt(prompt_id: str, body: EmptyRequest, request: Request, user: 
         return insert_prompt(conn, PromptCreate(preset_id=row["preset_id"], text=row["text"]), request, user, "prompt.rollback")
 
 
-def key_status(settings: Settings) -> dict[str, Any]:
-    key = settings.GEMINI_API_KEY.get_secret_value()
-    return {"configured": bool(key), "last_four": key[-4:] if len(key) >= 4 else None}
+def key_status(request: Request) -> dict[str, Any]:
+    summary = RateLimiter(settings=request.app.state.settings, clock=request.app.state.clock, pool=request.app.state.key_pool).snapshot()
+    keys = [{name: key[name] for name in ("id", "last4", "state", "used_today", "blocked_until")} for key in summary["keys"]]
+    return {"keys": keys, "count": len(keys)}
 
 
 @router.get("/apikey")
 def get_key(request: Request):
-    return key_status(request.app.state.settings)
+    return key_status(request)
 
 
 def atomic_env_key(path: Path, key: str) -> None:
     atomic_env_setting(path, "GEMINI_API_KEY", key)
 
 
-def atomic_env_setting(path: Path, name: str, value: str) -> None:
+def atomic_env_setting(path: Path, name: str, value: str, *, additional: dict[str, str] | None = None) -> None:
     """dotenv single-quote escaping; preserve every unrelated line byte-for-byte."""
-    if name not in {"GEMINI_API_KEY", "GEMINI_MOCK", "APP_SECRET_KEY"} or any(c in value for c in ("\r", "\n", "\x00")):
+    updates = {name: value, **(additional or {})}
+    if any(key not in {"GEMINI_API_KEY", "GEMINI_API_KEYS", "GEMINI_MOCK", "APP_SECRET_KEY"} or any(c in text for c in ("\r", "\n", "\x00")) for key, text in updates.items()):
         raise ValueError("Invalid startup setting")
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = path.read_bytes().decode("utf-8") if path.exists() else ""
     newline = "\r\n" if "\r\n" in existing else "\n"
-    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
-    replacement = name + "='" + escaped + "'" + newline
-    lines, found = [], False
+    def replacement(key):
+        escaped = updates[key].replace("\\", "\\\\").replace("'", "\\'")
+        return key + "='" + escaped + "'" + newline
+    lines, found = [], set()
     for binding in parse_stream(StringIO(existing)):
-        if binding.key == name:
-            if not found:
-                lines.append(replacement)
-                found = True
+        if binding.key in updates:
+            if binding.key not in found:
+                lines.append(replacement(binding.key))
+                found.add(binding.key)
         else:
             lines.append(binding.original.string)
-    if not found:
+    for key in updates.keys() - found:
         if lines and not lines[-1].endswith(("\n", "\r")):
             lines.append(newline)
-        lines.append(replacement)
+        lines.append(replacement(key))
     fd, temporary = tempfile.mkstemp(prefix=".env-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -392,36 +399,51 @@ def restrict_key_file(path: Path) -> None:
             raise OSError("Unable to secure configuration file") from None
 
 
+def key_pool_mutation(request, user, action, operation, ident=None):
+    pool = request.app.state.key_pool
+    pool.env_path = Path(getattr(request.app.state, "env_path", ENV_PATH))
+    try:
+        result = operation(pool)
+    except KeyError:
+        raise ApiError(404, "key_not_found", "Không tìm thấy API key.") from None
+    except ValueError:
+        raise ApiError(422, "invalid_key", "API key không hợp lệ (ít nhất 20 ký tự, không có khoảng trắng).") from None
+    except OSError:
+        raise ApiError(500, "key_write_failed", "Không thể ghi file cấu hình trên máy chủ.") from None
+    details = {"key_ids": pool.ids()} if ident is None else {}
+    with tx_immediate(settings=request.app.state.settings) as conn:
+        audit(conn, request, user, action, ident, details)
+    return result
+
+
 @router.put("/apikey")
 def update_key(body: KeyUpdate, request: Request, user: dict[str, Any] = Depends(require_admin)):
-    key = body.api_key.strip()
-    if not key or any(c in body.api_key for c in ("\r", "\n", "\x00")):
-        raise ApiError(422, "invalid_key", "API key không hợp lệ.")
-    settings = request.app.state.settings
-    with tx_immediate(settings=settings) as conn:
-        if not runtime(conn).get("queue_paused") or conn.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0]:
-            raise ApiError(409, "worker_busy", "Tạm dừng queue và chờ request đang chạy hoàn tất trước khi đổi key.")
-        from app.services.gemini import FakeGeminiClient, RealGeminiClient
-        candidate = settings.model_copy(update={"GEMINI_API_KEY": SecretStr(key)})
-        new_client = FakeGeminiClient() if settings.GEMINI_MOCK else RealGeminiClient(candidate)
-        try:
-            atomic_env_key(Path(getattr(request.app.state, "env_path", ENV_PATH)), key)
-        except OSError:
-            raise ApiError(500, "key_write_failed", "Không thể ghi file cấu hình trên máy chủ.") from None
-        settings.GEMINI_API_KEY = SecretStr(key)
-        # Worker and app share the new client. Pausing excludes concurrent dispatch.
-        request.app.state.gemini_client = new_client
-        worker = getattr(request.app.state, "worker", None)
-        if worker is not None:
-            worker.client = new_client
-        audit(conn, request, user, "apikey.update", details={"configured": True})
-    return key_status(settings)
+    key_pool_mutation(request, user, "apikey.replace", lambda pool: pool.replace(body.keys))
+    return key_status(request)
+
+
+@router.post("/apikeys/ingest")
+def ingest_keys(body: KeyIngest, request: Request, user: dict[str, Any] = Depends(require_admin)):
+    return key_pool_mutation(request, user, "apikey.ingest", lambda pool: pool.ingest_text(body.text))
+
+
+@router.delete("/apikeys/{key_id}")
+def delete_key(key_id: str, request: Request, user: dict[str, Any] = Depends(require_admin)):
+    key_pool_mutation(request, user, "apikey.delete", lambda pool: pool.remove(key_id), key_id)
+    return key_status(request)
+
+
+@router.post("/apikeys/{key_id}/reset")
+def reset_key(key_id: str, request: Request, user: dict[str, Any] = Depends(require_admin)):
+    key_pool_mutation(request, user, "apikey.reset", lambda pool: pool.reset(key_id), key_id)
+    return key_status(request)
 
 
 def queue_change(request: Request, user: dict[str, Any], *, paused: bool | None = None, reset: bool = False) -> dict[str, bool]:
     with tx_immediate(settings=request.app.state.settings) as conn:
         if paused is not None:
             put_setting(conn, "queue_paused", paused)
+            put_setting(conn, "queue_pause_reason", "manual" if paused else None)
         if reset:
             put_setting(conn, "circuit_open", False)
             put_setting(conn, "consecutive_errors", 0)
@@ -489,7 +511,7 @@ def export_history(request: Request, page: int = Query(1, ge=1), page_size: int 
 
 @router.get("/overview")
 def overview(request: Request, user: dict[str, Any] = Depends(require_admin)):
-    quota = RateLimiter(settings=request.app.state.settings, clock=request.app.state.clock).snapshot(user_id=user["id"])
+    quota = RateLimiter(settings=request.app.state.settings, clock=request.app.state.clock, pool=request.app.state.key_pool).snapshot(user_id=user["id"])
     quota["worker_running"] = bool(getattr(request.app.state, "worker_running", False))
     with closing(connect(request.app.state.settings)) as conn:
         counts = {r["state"]: r["n"] for r in conn.execute("SELECT state,count(*) n FROM jobs GROUP BY state")}

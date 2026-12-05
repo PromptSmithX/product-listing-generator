@@ -112,14 +112,14 @@ def test_settings_reads_persisted_limits_after_new_process_defaults(admin_client
     assert result["app_rpm"] == 7 and result["app_rpd"] == 300
 
 
-def test_key_rotation_refuses_running_attempt(admin_client, settings, app, tmp_path):
+def test_key_rotation_allows_running_attempt(admin_client, settings, app, tmp_path):
     app.state.env_path = tmp_path / ".env"
     admin_client.post("/api/admin/queue/pause", json={})
     user = admin_client.get("/api/auth/me").json()["user"]
     with tx_immediate(settings=settings) as conn:
         conn.execute("INSERT INTO jobs(id,user_id,mode,state,idempotency_key,input_snapshot_json,created_at,updated_at) VALUES(?,?,'test_api','running',?,'{}',?,?)", ("running-test", user["id"], "running-idem", "2026-12-04T00:00:00+00:00", "2026-12-04T00:00:00+00:00"))
-    assert admin_client.put("/api/admin/apikey", json={"api_key": "must-not-be-written"}).status_code == 409
-    assert not app.state.env_path.exists()
+    assert admin_client.put("/api/admin/apikey", json={"keys": ["safe-new-key-while-running"]}).status_code == 200
+    assert app.state.env_path.exists()
 
 
 def test_api_key_redaction_atomic_write_and_preserve_lines(admin_client, settings, app, tmp_path, monkeypatch):
@@ -129,9 +129,6 @@ def test_api_key_redaction_atomic_write_and_preserve_lines(admin_client, setting
     app.state.env_path = path
     app.state.worker = SimpleNamespace(client=app.state.gemini_client, stop=lambda: None)
     secret = "new-unique-server-secret-9876"
-    assert admin_client.put("/api/admin/apikey", json={"api_key": secret}).status_code == 409
-    assert path.read_bytes() == original
-    assert admin_client.post("/api/admin/queue/pause", json={}).status_code == 200
     calls = []
     original_replace = os.replace
     def checked_replace(source, dest):
@@ -142,15 +139,17 @@ def test_api_key_redaction_atomic_write_and_preserve_lines(admin_client, setting
         original_replace(source, dest)
     from pathlib import Path
     monkeypatch.setattr(admin.os, "replace", checked_replace)
-    response = admin_client.put("/api/admin/apikey", json={"api_key": secret})
+    response = admin_client.put("/api/admin/apikey", json={"keys": [secret]})
     assert response.status_code == 200, response.text
-    assert response.json() == {"configured": True, "last_four": "9876"}
+    assert response.json()["count"] == 1
+    assert response.json()["keys"][0]["last4"] == "9876"
     assert secret not in response.text and secret not in admin_client.get("/api/admin/apikey").text
     assert calls
     assert b"# config\r\nAPP_SECRET_KEY=keep-this\r\n" in path.read_bytes()
     assert b"OTHER='hello world'\r\n" in path.read_bytes()
-    assert dotenv_values(path)["GEMINI_API_KEY"] == secret
-    assert settings.GEMINI_API_KEY.get_secret_value() == secret
+    assert dotenv_values(path)["GEMINI_API_KEYS"] == secret
+    assert dotenv_values(path)["GEMINI_API_KEY"] == ""
+    assert settings.api_keys() == [secret]
     assert app.state.gemini_client is not None
     assert app.state.worker.client is app.state.gemini_client
     with closing(connect(settings)) as conn:
@@ -162,7 +161,7 @@ def test_api_key_redaction_atomic_write_and_preserve_lines(admin_client, setting
 
 @pytest.mark.parametrize("key", ["", "  ", "bad\nkey", "bad\rkey", "bad\x00key"])
 def test_bad_keys_rejected(admin_client, key):
-    assert admin_client.put("/api/admin/apikey", json={"api_key": key}).status_code == 422
+    assert admin_client.put("/api/admin/apikey", json={"keys": [key]}).status_code == 422
 
 
 def test_env_write_failure_cleans_temp_and_preserves_key(admin_client, app, tmp_path, monkeypatch, settings):
@@ -170,7 +169,7 @@ def test_env_write_failure_cleans_temp_and_preserves_key(admin_client, app, tmp_
     app.state.env_path = path
     admin_client.post("/api/admin/queue/pause", json={})
     monkeypatch.setattr(admin.os, "replace", lambda *_: (_ for _ in ()).throw(OSError("secret error text")))
-    response = admin_client.put("/api/admin/apikey", json={"api_key": "private-new-key"})
+    response = admin_client.put("/api/admin/apikey", json={"keys": ["private-new-key-long-enough"]})
     assert response.status_code == 500
     assert "secret error text" not in response.text
     assert path.read_text() == "OTHER=untouched\n"

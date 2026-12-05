@@ -55,6 +55,17 @@ def test_refresh_schema(real):
     assert client.client.models.generate_content.call_args.kwargs["config"].response_json_schema == gemini_json_schema(RefreshMetadata)
 
 
+def test_explicit_key_overrides_legacy_without_changing_settings(settings, monkeypatch):
+    constructor = Mock()
+    monkeypatch.setattr("google.genai.Client", constructor)
+    settings.GEMINI_API_KEY = SecretStr("offline-legacy-key-placeholder")
+    RealGeminiClient(settings, api_key="offline-explicit-key-placeholder")
+    assert constructor.call_args.kwargs["api_key"] == "offline-explicit-key-placeholder"
+    assert settings.GEMINI_API_KEY.get_secret_value() == "offline-legacy-key-placeholder"
+    RealGeminiClient(settings)
+    assert constructor.call_args.kwargs["api_key"] == "offline-legacy-key-placeholder"
+
+
 @pytest.mark.parametrize("overrides,kind", [
     ({"prompt_feedback": NS(block_reason="SAFETY")}, "safety"),
     ({"candidates": [NS(finish_reason="SAFETY")]}, "safety"),

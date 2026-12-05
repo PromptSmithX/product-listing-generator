@@ -204,7 +204,7 @@ def test_restart_interrupts_running_and_preserves_quota(staff_client, settings, 
 
 
 def test_admin_test_api_limiter_settings_and_real_worker_rotation(admin_client, settings, app, fake_clock, fake_gemini, tmp_path):
-    worker = Worker(settings=settings, gemini_client=fake_gemini, clock=fake_clock)
+    worker = Worker(settings=settings, pool=app.state.key_pool, clock=fake_clock)
     app.state.worker = worker
     app.state.env_path = tmp_path / ".env"
     result = ok(admin_client.post("/api/admin/test-api", json={"idempotency_key": "before-rotation", "confirm_quota": True}), 202)
@@ -212,20 +212,24 @@ def test_admin_test_api_limiter_settings_and_real_worker_rotation(admin_client, 
     assert len(fake_gemini.calls) == 1 and len(fake_gemini.calls[0]["images"]) == 1
     assert ok(admin_client.get(f'/api/jobs/{result["job"]["id"]}'))["state"] == "succeeded"
     ok(admin_client.post("/api/admin/queue/pause", json={}))
-    ok(admin_client.put("/api/admin/apikey", json={"api_key": "offline-test-key-only"}))
-    assert worker.client is app.state.gemini_client and worker.client is not fake_gemini
+    ok(admin_client.put("/api/admin/apikey", json={"keys": ["offline-test-key-only"]}))
+    new_client = worker.pool.client(worker.pool.ids()[0])
+    assert new_client is not fake_gemini
     ok(admin_client.patch("/api/admin/settings", json={"app_rpm": 2, "app_rpd": 10}))
     ok(admin_client.post("/api/admin/test-api", json={"idempotency_key": "after-rotation", "confirm_quota": True}), 202)
     fake_clock.advance(5)
     assert not worker.run_once()  # paused still applies to the real limiter
     ok(admin_client.post("/api/admin/queue/resume", json={}))
-    assert worker.run_once() and len(worker.client.calls) == 1
+    assert worker.run_once() and len(new_client.calls) == 1
     quota = ok(admin_client.get("/api/admin/overview"))["quota"]
-    assert quota["used_today"] == 2 and quota["remaining_today"] == 8 and quota["app_rpm"] == 2
+    assert quota["used_today"] == 1 and quota["remaining_today"] == 9 and quota["app_rpm"] == 2
     ok(admin_client.post("/api/admin/test-api", json={"idempotency_key": "rpm-denied", "confirm_quota": True}), 202)
     fake_clock.advance(5)
+    assert worker.run_once()
+    ok(admin_client.post("/api/admin/test-api", json={"idempotency_key": "rpm-full", "confirm_quota": True}), 202)
+    fake_clock.advance(5)
     assert not worker.run_once()
-    assert scalar(settings, "SELECT count(*) FROM api_attempts") == 2
+    assert scalar(settings, "SELECT count(*) FROM api_attempts") == 3
     assert "offline-test-key-only" not in admin_client.get("/api/admin/audit").text
 
 

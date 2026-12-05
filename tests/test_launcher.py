@@ -14,7 +14,7 @@ from app.routes import admin
 @pytest.fixture
 def startup(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    for name in ("GEMINI_API_KEY", "GEMINI_MOCK", "APP_SECRET_KEY", "APP_HOST", "APP_PORT"):
+    for name in ("GEMINI_API_KEY", "GEMINI_API_KEYS", "GEMINI_MOCK", "APP_SECRET_KEY", "APP_HOST", "APP_PORT"):
         monkeypatch.delenv(name, raising=False)
     Path(".env.example").write_text("# local config\nGEMINI_API_KEY=\nGEMINI_MOCK=0\nAPP_SECRET_KEY=\nAPP_HOST=127.0.0.1\n", encoding="utf-8")
     secured = []
@@ -57,10 +57,10 @@ def test_first_run_mock_choice_is_persisted(startup, monkeypatch, capsys, choice
     assert launcher.prepare() == 0
 
 
-def test_noninteractive_missing_key_keeps_failure_without_prompt(startup, monkeypatch):
+def test_noninteractive_missing_key_continues_without_prompt(startup, monkeypatch):
     monkeypatch.setattr(launcher.sys.stdin, "isatty", lambda: False)
     monkeypatch.setattr(launcher.getpass, "getpass", lambda prompt: pytest.fail("No console must not prompt"))
-    assert launcher.prepare() == 2
+    assert launcher.prepare() == 0
     assert Path(".env").exists() and dotenv_values(".env")["APP_SECRET_KEY"]
 
 
@@ -71,9 +71,9 @@ def test_existing_key_does_not_prompt(startup, monkeypatch):
     assert dotenv_values(".env")["GEMINI_API_KEY"] == "existing-key"
 
 
-def test_empty_interactive_input_keeps_missing_key_failure(startup, monkeypatch):
+def test_empty_interactive_input_allows_later_admin_keys(startup, monkeypatch):
     monkeypatch.setattr(launcher.getpass, "getpass", lambda prompt: "  ")
-    assert launcher.prepare() == 2
+    assert launcher.prepare() == 0
     assert dotenv_values(".env")["GEMINI_API_KEY"] == ""
 
 
