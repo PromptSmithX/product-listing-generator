@@ -32,6 +32,25 @@ def test_migrations_idempotent_and_seed_hashes(settings):
         assert json.loads(conn.execute("SELECT value_json FROM app_settings WHERE key='queue_paused'").fetchone()[0]) is False
 
 
+def test_upgrade_keeps_historical_owner_and_foreign_keys(settings, tmp_path):
+    previous = tmp_path / 'previous-migrations'
+    previous.mkdir()
+    for path in MIGRATIONS_DIR.iterdir():
+        if path.is_file() and path.name[:3] in {'001', '002', '003'}:
+            shutil.copy2(path, previous / path.name)
+    migrate(settings, migrations_dir=previous)
+    with closing(connect(settings)) as conn:
+        conn.execute("INSERT INTO users(id,username,password_hash,role,created_at) VALUES('old','previous-user','old-hash','staff',?)", (utcnow(),))
+        product_id = _product(conn, 'old', None)
+    assert migrate(settings) == [4]
+    assert migrate(settings) == []
+    with closing(connect(settings)) as conn:
+        assert conn.execute('SELECT owner_id FROM products WHERE id=?', (product_id,)).fetchone()[0] == 'old'
+        assert conn.execute("SELECT password_hash FROM users WHERE id='old'").fetchone()[0] == 'old-hash'
+        assert conn.execute("SELECT role FROM users WHERE username='local'").fetchone()[0] == 'admin'
+        assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
 def test_connection_pragmas_and_rollback(db, settings):
     assert db.isolation_level is None
     assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -87,10 +106,10 @@ def test_backup_restore_roundtrip(settings, create_user, fake_clock, tmp_path):
         conn.execute("INSERT INTO api_attempts(id,job_id,user_id,mode,project_label,model,started_at,quota_date) VALUES('a','j',?,'generate_all','project','gemini-3.1-flash-lite',?,'2026-01-01')", (user["id"], now))
     dest = backup(tmp_path / "snapshot.sqlite3", settings)
     with tx_immediate(settings=settings) as conn:
-        conn.execute("UPDATE users SET username='changed'")
+        conn.execute("UPDATE users SET username='changed' WHERE username='staff'")
     restore(dest, settings)
     with closing(connect(settings)) as conn:
-        assert conn.execute("SELECT username FROM users").fetchone()[0] == "staff"
+        assert conn.execute("SELECT username FROM users WHERE username='staff'").fetchone()[0] == "staff"
         assert conn.execute("SELECT current_revision_id FROM products").fetchone()[0] == "r"
         assert conn.execute("SELECT quota_date FROM api_attempts").fetchone()[0] == "2026-01-01"
         assert conn.execute("SELECT state FROM jobs").fetchone()[0] == "queued"

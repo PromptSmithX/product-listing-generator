@@ -403,7 +403,7 @@ async function initialize() {
   for (const id of ['image-input', 'folder-input']) bind(id, (event) => upload(event.target.files), 'change');
   bind('drop-zone', () => $('image-input').click());
   bind('drop-zone', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('image-input').click(); } }, 'keydown');
-  for (const type of ['dragover', 'dragleave', 'drop']) $('drop-zone').addEventListener(type, (e) => { e.preventDefault(); $('drop-zone').classList.toggle('dragging', type === 'dragover'); if (type === 'drop') run(() => upload(e.dataTransfer.files)); });
+  for (const type of ['dragover', 'dragleave', 'drop']) $('drop-zone').addEventListener(type, (e) => { e.preventDefault(); $('drop-zone').classList.toggle('dragging', type === 'dragover'); if (type === 'drop') run(() => upload([...e.dataTransfer.files].filter((file) => !/\.txt$/i.test(file.name)))); });
   bind('generate-selected', () => generate(false)); bind('generate-all', () => generate(true));
   bind('merge-products', async () => {
     if (state.selected.size < 2) { tell('Chọn ít nhất 2 sản phẩm để gộp.', true); return; }

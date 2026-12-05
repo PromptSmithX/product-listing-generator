@@ -56,19 +56,17 @@ def test_create_csv_download_history_and_record(staff_client, tiny_png, db, fake
     assert not fake_gemini.calls
 
 
-def test_exports_foreign_ids_and_download(staff_client, second_staff_client, tiny_png):
+def test_exports_from_legacy_users_are_visible(staff_client, tiny_png, db, create_user):
     product = listing(staff_client, tiny_png, approved=True)
     export = staff_client.post("/api/exports", json={"format": "json"}).json()
-    assert second_staff_client.get(export["download_url"]).status_code == 404
-    for endpoint in ("/api/exports", "/api/exports/preview"):
-        body = {"product_ids": [product["id"]], "include_drafts": True}
-        if endpoint == "/api/exports":
-            body = {"format": "json", "filters": body}
-        assert second_staff_client.post(endpoint, json=body).status_code == 404
-    assert second_staff_client.get("/api/exports").json()["total"] == 0
-    assert second_staff_client.post("/api/exports/preview", json={}).json()["row_count"] == 0
-    assert second_staff_client.post("/api/exports", json={"format": "csv"}).json()["error"]["code"] == "empty_export"
-    assert second_staff_client.post("/api/exports/preview", json={"owner_id": product["owner_id"]}).status_code == 403
+    legacy = create_user(username="legacy-exporter")
+    db.execute("UPDATE exports SET user_id=? WHERE id=?", (legacy["id"], export["id"]))
+    db.execute("UPDATE products SET owner_id=? WHERE id=?", (legacy["id"], product["id"]))
+    assert staff_client.get(export["download_url"]).status_code == 200
+    assert staff_client.get("/api/exports").json()["total"] == 1
+    assert staff_client.get("/api/exports").json()["items"][0]["user_id"] == legacy["id"]
+    assert staff_client.post("/api/exports/preview", json={}).json()["row_count"] == 1
+    assert staff_client.post("/api/exports", json={"format": "csv"}).status_code == 201
 
 
 def test_json_xlsx_downloads_and_purged_file(staff_client, tiny_png, settings):
@@ -107,5 +105,4 @@ def test_preview_limit_and_admin_explicit_foreign_selection(staff_client, admin_
     response = admin_client.post("/api/exports", json=body)
     assert response.status_code == 201, response.text
     assert admin_client.get(response.json()["download_url"]).status_code == 200
-    # Admin does not inherit the creator's export ownership implicitly.
-    assert staff_client.get(response.json()["download_url"]).status_code == 404
+    assert staff_client.get(response.json()["download_url"]).status_code == 200

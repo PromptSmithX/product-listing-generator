@@ -1,10 +1,10 @@
 # Product Listing Generator
 
-Ứng dụng nội bộ tạo **title, description và tags** từ ảnh sản phẩm bằng Gemini. Nhân viên có dữ liệu riêng; admin quản lý tài khoản, prompt/preset và quota. Kết quả luôn là bản nháp, cần người dùng kiểm tra và duyệt trước khi xuất. Không tự đăng lên sàn.
+Ứng dụng desktop cá nhân tạo **title, description và tags** từ ảnh sản phẩm bằng Gemini. Dữ liệu lưu cục bộ, không đăng nhập; bạn quản lý API key, prompt/preset và quota. Kết quả luôn là bản nháp, cần người dùng kiểm tra và duyệt trước khi xuất. Không tự đăng lên sàn.
 
 ```mermaid
 flowchart LR
-    Browser[Trình duyệt · HTML/JS tiếng Việt] --> API[FastAPI · session/CSRF/ownership]
+    Desktop[Cửa sổ pywebview · HTML/JS tiếng Việt] --> API[FastAPI loopback · Host/launch token]
     API --> DB[(SQLite WAL · jobs/revisions/quota/audit)]
     API --> Files[DATA_DIR · ảnh riêng và exports]
     DB --> Worker[1 worker · limiter bền vững]
@@ -14,40 +14,41 @@ flowchart LR
     Worker --> DB
 ```
 
-## Chạy lần đầu trên Windows
+## Chạy trên Windows
 
-Python **3.12 trở lên** (launcher tìm 3.14 → 3.13 → 3.12), Windows hoặc Linux/macOS, trình duyệt hiện đại. Lần cài cần Internet để tải `requirements.txt`; chế độ mock sau khi cài không gọi Gemini. Máy chủ cần quyền ghi thư mục dự án và DATA_DIR.
+Cần Python **3.12 trở lên** (kèm launcher `py`) và **Microsoft Edge WebView2 Runtime**. Lần đầu cần Internet để cài dependencies. Giải nén/clone vào thư mục riêng có quyền ghi, rồi nhấp đúp `start.bat`.
 
-1. Cài Python từ python.org, bao gồm Windows Python launcher (`py`). Giải nén/clone dự án vào thư mục riêng.
-2. Nhấp đúp `start.bat` hoặc chạy từ bất kỳ thư mục hiện tại nào. Script tạo `.venv`, cài dependencies, chép `.env.example` sang `.env` và tiếp tục thiết lập ngay lần đầu. Những lần sau chỉ cài dependencies khi SHA-256 của `requirements.txt` khác dấu lưu trong `.venv/.requirements.sha256`.
-3. Khi chưa có key và đang chạy thật, cửa sổ hỏi: `Dán GEMINI_API_KEY rồi Enter (gõ M để chạy chế độ MOCK thử nghiệm):`. Key không hiện khi nhập và được lưu vào `.env` bằng thay thế file nguyên tử với quyền truy cập hạn chế; gõ `M` lưu `GEMINI_MOCK=1`. Có thể Enter để thêm key sau trong **Quản trị → API key**; chế độ không tương tác cũng khởi động được khi chưa có key, hàng đợi chờ đến khi thêm key. Có thể tự sửa `.env` trước khi chạy; xác nhận quota thực tế và giữ `APP_HOST=127.0.0.1` khi chỉ dùng trên máy.
-4. Script tự tạo `APP_SECRET_KEY` nếu trống, chạy `python -m app.cli migrate`, sao lưu DB trước migration đang chờ trên DB có dữ liệu. Nếu chưa có admin hoạt động, script hướng dẫn và chạy tương tác `python -m app.cli create-admin`.
-5. Nhập username và mật khẩu hai lần (ít nhất 10 ký tự, không hiện khi nhập). Server chạy **1 process, không reload**, trình duyệt tự mở tại `http://127.0.0.1:8765`. Dùng Ctrl+C để dừng và chờ worker kết thúc.
+Script tạo `.venv`, cài `requirements.txt` khi hash thay đổi, chép `.env.example` sang `.env`, chạy migrations và mở **cửa sổ desktop riêng** 1400 × 900. Không cần username, mật khẩu hay tab trình duyệt. Khi chưa có key, ứng dụng vẫn mở và hàng đợi chờ key. Đóng cửa sổ để dừng server và worker; lần mở thứ hai sẽ thông báo ứng dụng đang chạy.
 
-Cửa sổ Windows hiển thị lý do và chờ nhấn phím khi khởi động thất bại; sau khi máy chủ dừng cũng chờ nhấn phím để bạn đọc thông báo.
+Tạo file `keys.txt`, mỗi dòng một Gemini API key, rồi **kéo thả file vào bất kỳ trang nào trong cửa sổ**. Lớp gợi ý hiện khi kéo file; thông báo cho biết số key đã thêm, trùng và dòng không hợp lệ. Badge trên header hiển thị số key sẵn sàng, màu đỏ khi bằng 0. Ảnh vẫn kéo thả vào vùng tải ảnh như trước; có thể thêm/xóa/reset key trong **Admin → API key**. Không chia sẻ file key hay `.env`.
 
-Không có mật khẩu mặc định. Tạo admin thủ công hoặc đặt lại mật khẩu:
+`.env` và `DATA_DIR` tương đối nằm cạnh exe khi đóng gói, hoặc ở thư mục repo khi chạy source, độc lập với thư mục hiện tại. `APP_HOST` chỉ nhận loopback. `APP_SECRET_KEY` có thể để trống, ứng dụng tự sinh giá trị trong bộ nhớ; token bảo vệ thao tác ghi được tạo mới mỗi lần chạy.
+
+## Chạy dev và Linux/macOS
+
+Trên Windows, nhấp đúp `dev.bat` để mở desktop với DevTools và log debug. Script này giữ nguyên `GEMINI_MOCK` trong `.env`; muốn chạy offline hãy tự đặt `GEMINI_MOCK=1` trước khi mở.
 
 ```powershell
-.venv\Scripts\python.exe -m app.cli create-admin
-.venv\Scripts\python.exe -m app.cli reset-password --username admin
+.venv\Scripts\python.exe -m app.desktop --dev
+.venv\Scripts\python.exe -m app.desktop --dev --port 8765
+# Debug bằng trình duyệt khi cần:
+.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8765
 ```
 
-Đặt lại mật khẩu thu hồi các session cũ. Không truyền mật khẩu qua command line. `.env` chứa bí mật; không chia sẻ, không commit. Có thể tự tạo secret bằng `python -c "import secrets; print(secrets.token_urlsafe(48))"` rồi điền vào `.env`; launcher không in secret.
-
-## Linux/macOS
+Lệnh `python -m uvicorn app.main:app --host 127.0.0.1 --port 8765` vẫn hoạt động để debug bằng trình duyệt tại `http://127.0.0.1:8765/`. Mỗi lệnh chỉ chạy một instance, không dùng `--reload` hay nhiều workers.
 
 ```bash
 chmod +x start.sh
 ./start.sh
-# Lần đầu dán API key hoặc gõ M tại lời nhắc
+# Hoặc sau khi cài dependencies:
+.venv/bin/python -m app.desktop --dev
 ```
 
-Script dùng Python ≥3.12 và `.venv/bin/python`, các bước giống Windows, có lưu hash dependencies và chờ Enter khi kết thúc trong terminal tương tác. Nếu bản Linux thiếu `venv`/`pip`, cài gói tương ứng của hệ điều hành. Trên máy không có desktop, tự mở URL trên máy khách; việc tự mở trình duyệt có thể không khả dụng.
+Linux cần desktop và runtime GTK/WebKit hoặc Qt tương thích pywebview; macOS dùng WebKit của hệ thống. `start.sh` giữ logic venv/hash tương tự Windows. Xem [hướng dẫn đóng gói](docs/T9_DELIVERY.md) để tạo bản onedir bằng PyInstaller; repo chỉ cung cấp spec, chưa build exe.
 
 ## Mock và cấu hình
 
-`GEMINI_MOCK=1` dùng FakeGeminiClient, hiển thị **MOCK MODE**, lưu DB riêng `DATA_DIR/mock.sqlite3`; chế độ thật dùng `DATA_DIR/app.sqlite3`. Mock không hiểu ảnh và không sử dụng quota Google. Nên đặt `DATA_DIR=./data/mock-demo` để tách cả ảnh/export; hai chế độ mặc định chỉ tách DB, không tách thư mục ảnh. Users/admin cũng riêng theo DB. Tắt mock không chuyển tài khoản hay dữ liệu sang DB thật.
+`GEMINI_MOCK=1` dùng FakeGeminiClient, hiển thị **MOCK MODE**, lưu DB riêng `DATA_DIR/mock.sqlite3`; chế độ thật dùng `DATA_DIR/app.sqlite3`. Mock không hiểu ảnh và không sử dụng quota Google. Nên đặt `DATA_DIR=./data/mock-demo` để tách cả ảnh/export; hai chế độ mặc định chỉ tách DB, không tách thư mục ảnh. Mỗi DB có một user local để giữ foreign keys. Tắt mock không chuyển dữ liệu sang DB thật.
 
 Mọi khóa cấu hình trong [.env.example](.env.example); biến môi trường của process ưu tiên hơn `.env`. Các giá trị dưới đây là mặc định nội bộ, cần xác nhận quota thực tế trong AI Studio, không phải cam kết quota/giá của Google.
 
@@ -57,8 +58,8 @@ Mọi khóa cấu hình trong [.env.example](.env.example); biến môi trườn
 | GEMINI_API_KEY | trống | Tương thích cấu hình cũ; gộp vào cuối danh sách, loại trùng |
 | GEMINI_MODEL | gemini-3.1-flash-lite | Model cố định |
 | GEMINI_PROJECT_LABEL | internal-free-project | Nhãn cho lượt gọi trước T8; lượt mới lưu mã băm của key |
-| APP_HOST / APP_PORT | 127.0.0.1 / 8765 | Địa chỉ và cổng bind |
-| APP_SECRET_KEY | trống trong mẫu | Bắt buộc; launcher tạo ngẫu nhiên khi trống |
+| APP_HOST / APP_PORT | 127.0.0.1 / 8765 | Chỉ loopback; desktop chọn port trống nếu không truyền --port |
+| APP_SECRET_KEY | trống trong mẫu | Tùy chọn tương thích cũ; tự sinh trong bộ nhớ nếu trống |
 | PROVIDER_RPM / PROVIDER_RPD | 15 / 500 | Giới hạn **mỗi key** do người vận hành xác nhận |
 | APP_RPM / APP_RPD | 12 / 480 | Trần ứng dụng **mỗi key**; không vượt provider |
 | GEMINI_TPM_LIMIT | trống | TPM **mỗi key**, tùy chọn; để trống khi chưa biết |
@@ -91,7 +92,7 @@ Admin có thể thay APP_RPM/RPD, TPM, cap/người/ngày, retention và auto-re
 6. Kiểm tra nội dung; xác nhận cảnh báo nếu có, rồi **Duyệt nội dung**. Bản stale hoặc có lỗi cứng không duyệt được. Chỉnh nội dung sau duyệt sẽ tạo nháp mới.
 7. **Xuất file** CSV/XLSX/JSON: mặc định chỉ revision hiện tại đã duyệt, không stale, không lỗi. Có tùy chọn bao gồm draft và status. CSV có UTF-8 BOM để Excel đọc đúng tiếng Việt; XLSX dùng ô text, giá trị có thể thành công thức trong spreadsheet được thêm dấu `'`. JSON giữ nguyên chuỗi dữ liệu và mảng tags, không phải file spreadsheet.
 
-Cache chỉ dùng kết quả **đã duyệt, hiện tại, không stale/lỗi**, cùng chủ sở hữu và toàn bộ input key (ảnh theo thứ tự, facts, profile/version, prompt, model, ngôn ngữ, mode/title). Cache hit tạo **nháp mới**, không tăng api_attempts và không tự duyệt. Chọn force/regenerate có xác nhận để bỏ qua cache. Không có cache chung giữa nhân viên.
+Cache chỉ dùng kết quả **đã duyệt, hiện tại, không stale/lỗi**, cùng chủ sở hữu và toàn bộ input key (ảnh theo thứ tự, facts, profile/version, prompt, model, ngôn ngữ, mode/title). Cache hit tạo **nháp mới**, không tăng api_attempts và không tự duyệt. Chọn force/regenerate có xác nhận để bỏ qua cache. Cache giữ ranh giới owner lịch sử; dữ liệu cũ vẫn đọc/xuất được bằng user local.
 
 ## Quota, lỗi và khởi động lại
 
@@ -103,19 +104,19 @@ Restart giữ nguyên reservations và trạng thái key; job đang running thà
 
 Mỗi job còn có trần retry tự động theo tổng bản ghi `api_attempts`: `MAX_ATTEMPTS × max(1, số key hiện tại)`, kể cả chuyển nhanh sang key khác. Nếu lỗi quota không rõ loại (`rate_unknown`) liên tiếp đạt `3 × số key chưa bị vô hiệu hóa` và mọi key đó đều đã gặp lỗi này trong chuỗi hiện tại, circuit breaker sẽ mở. Key đang chờ tạm vẫn tính vào ngưỡng; lỗi khác hoặc một lần thành công sẽ xóa chuỗi lỗi.
 
-## Admin, API key và prompt/preset
+## API key và prompt/preset
 
-Admin quản lý staff, xem tất cả sản phẩm/jobs/quota/audit/export qua màn quản trị. Staff chỉ truy cập tài nguyên của mình; ID của người khác trả 404. Session cookie HttpOnly, SameSite=Lax, hết hạn 12 giờ; thao tác ghi có CSRF. Không lưu key trong browser/localStorage, DB hoặc exports. Trong **Quản trị → API key**, dán nhiều key, mỗi dòng một key (hoặc phân cách dấu phẩy); bỏ qua dòng trống và chú thích `#`, loại trùng, từ chối token dưới 20 ký tự hoặc có khoảng trắng bên trong. Danh sách chỉ hiện bốn ký tự cuối, trạng thái và lượt dùng hôm nay; có nút xóa/đặt lại trạng thái từng key. Thêm/xóa key an toàn khi queue đang chạy; request đang gọi giữ client cũ đến khi hoàn tất. Server ghi `GEMINI_API_KEYS` và xóa giá trị legacy `GEMINI_API_KEY` trong một lần thay file `.env` nguyên tử, hạn chế quyền file; audit chỉ lưu mã key. Nạp lại hoặc dán lại key bị vô hiệu hóa sẽ bật lại key đó; đặt lại trạng thái xóa cả chặn tạm thời, không xóa quota đã dùng. Không dán key vào prompt hoặc facts.
+User cố định `local` có role `admin`, đọc/sửa tất cả dữ liệu cũ mà không thay owner_id/user_id lịch sử. Không có quản lý tài khoản, session hay logout. Mọi thao tác ghi cần launch token từ trang hiện tại. Không lưu key trong browser/localStorage, DB hoặc exports. Trong **Quản trị → API key**, dán nhiều key, mỗi dòng một key (hoặc phân cách dấu phẩy); bỏ qua dòng trống và chú thích `#`, loại trùng, từ chối token dưới 20 ký tự hoặc có khoảng trắng bên trong. Danh sách chỉ hiện bốn ký tự cuối, trạng thái và lượt dùng hôm nay; có nút xóa/đặt lại trạng thái từng key. Thêm/xóa key an toàn khi queue đang chạy; request đang gọi giữ client cũ đến khi hoàn tất. Server ghi `GEMINI_API_KEYS` và xóa giá trị legacy `GEMINI_API_KEY` trong một lần thay file `.env` nguyên tử, hạn chế quyền file; audit chỉ lưu mã key. Nạp lại hoặc dán lại key bị vô hiệu hóa sẽ bật lại key đó; đặt lại trạng thái xóa cả chặn tạm thời, không xóa quota đã dùng. Không dán key vào prompt hoặc facts.
 
 Prompt mặc định lấy từ `prompts/default.md`, bản nội dung **title v2** có guardrails chung tại `prompts/base_guardrails.md`. Version DB ban đầu là `general-en-v1` / profile v1 (v1 là số version lưu trữ, khác tên nội dung title v2). Default profile nội bộ dùng title 115–140 ký tự, 13 tags, tối đa 30 ký tự/tag; **chưa xác minh quy tắc của sàn cụ thể**.
 
 Admin có thể preview/import `.md`/`.txt` UTF-8, lưu prompt version, tạo preset version và rollback bằng **version mới**. Biến được phép: `{{language}}`, `{{marketplace}}`, `{{title_max_chars}}`, `{{tag_target_count}}`, `{{tag_max_chars}}`, `{{description_max_chars}}`. Không hỗ trợ câu lệnh Jinja hay biến khác. Phát hiện xung đột đơn giản về số tags/giới hạn ký tự; admin vẫn cần đọc prompt. Khi chọn prompt mới cho preset, `constraints.system_prompt_version` phải khớp version prompt. Lưu prompt không tự kích hoạt preset. Sản phẩm ghim profile version khi upload; muốn dùng version mới cho sản phẩm cũ, chọn profile khác rồi chọn lại profile mong muốn khi không có job đang chạy. Job đã enqueue giữ snapshot prompt/profile/input cũ dù admin sửa version sau đó.
 
-## Triển khai LAN và bảo mật
+## Bảo vệ ứng dụng cục bộ
 
-Mặc định chỉ localhost. Trong LAN tin cậy, cấu hình host bind phù hợp và firewall chỉ cho IP/subnet cần dùng. **Không mở port trực tiếp ra Internet** và không port-forward router. Khuyến nghị HTTPS reverse proxy (Caddy/Nginx/IIS) trước Uvicorn bind `127.0.0.1`; proxy HTTPS chuyển `X-Forwarded-Proto: https` và chỉ tin proxy được chỉ định. Uvicorn mặc định tin proxy loopback; không dùng `--forwarded-allow-ips '*'` trên mạng không tin cậy.
+Server chỉ bind loopback; `APP_HOST=0.0.0.0`, `::` hoặc IP LAN bị từ chối với thông báo tiếng Việt. HTTP chỉ nhận `Host` là `127.0.0.1:<port>`, `localhost:<port>` hoặc `[::1]:<port>`, port phải khớp socket server. Request ghi thiếu/sai `X-CSRF-Token` trả 403; token ngẫu nhiên theo process được đưa vào meta của trang và JS tự gửi. Giữ CSP, giới hạn body và security headers. Không mount DATA_DIR thành static hay mở server ra mạng.
 
-Cookie đặt **Secure** khi request được nhận diện HTTPS; kiểm tra Secure trong DevTools sau cấu hình reverse proxy. Với HTTP localhost, cookie không Secure để có thể đăng nhập; HTTP LAN không mã hóa mật khẩu/session. Giữ CSP mặc định, không bật CORS rộng, không mount DATA_DIR thành static. Hạn chế quyền `.env`, DATA_DIR và backup cho tài khoản server; trên Windows key update dùng ACL riêng, POSIX dùng mode 600. Backup chứa tài khoản/session và ảnh riêng, cần cất an toàn; `.env` cần sao lưu riêng, không nằm trong bundle.
+`.env`, DATA_DIR và backup cần quyền riêng cho tài khoản máy. Key được ghi nguyên tử với ACL trên Windows hoặc mode 600 trên POSIX. Backup có ảnh và dữ liệu cũ, cần cất an toàn; `.env` sao lưu riêng, không nằm trong bundle.
 
 ## Backup, restore và retention
 
@@ -145,10 +146,9 @@ Live smoke **tùy chọn**, chưa chạy trong delivery: đặt `RUN_LIVE_GEMINI
 | Hiện tượng | Cách xử lý |
 | --- | --- |
 | Không tìm thấy Python | Cài Python ≥3.12 kèm launcher/venv; kiểm tra `py -3.14 --version` hoặc `python3 --version` |
-| Script dừng sau tạo `.env` | Sửa cấu hình rồi chạy lại; đây là bước cài lần đầu |
-| Invalid configuration / startup stopped | Kiểm tra secret không trống, quota APP ≤ PROVIDER, concurrency 1 và MAX_FILES_PER_UPLOAD trong 1–100; không gửi `.env` cho người khác |
-| Không có admin / quên mật khẩu | Dùng create-admin/reset-password tương tác trong đúng chế độ DB |
-| 401/403 | Đăng nhập lại/kiểm tra role; session 12h hoặc tài khoản bị khóa |
+| Cửa sổ không mở | Cài Edge WebView2 Runtime, kiểm tra quyền ghi thư mục và thông báo khởi động |
+| Invalid configuration / startup stopped | Kiểm tra APP_HOST là loopback, quota APP ≤ PROVIDER, concurrency 1 và MAX_FILES_PER_UPLOAD trong 1–100; không gửi `.env` cho người khác |
+| 400 / 403 | Dùng đúng địa chỉ loopback và port; tải lại trang/mở lại cửa sổ để lấy token hiện tại |
 | 409 khi sửa/duyệt | Reload revision mới nhất; xử lý stale/active job trước |
 | 413 / 422 ảnh | UI chọn ≤MAX_FILES_PER_UPLOAD ảnh/lô và tự chia request ≤20 (hoặc giới hạn lô thấp hơn); giảm kích thước, dùng PNG/JPEG/WEBP tĩnh; upload lại nếu đã purge |
 | Queue không chạy | Kiểm tra pause/circuit/backoff/quota, key/model, worker_running, instance khác giữ worker.lock; không xóa lock file khi server đang chạy |

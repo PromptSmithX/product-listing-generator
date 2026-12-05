@@ -1,6 +1,8 @@
 """App factory and single-process worker ownership; import requires no secrets."""
 import logging
 import os
+import secrets
+from contextlib import closing
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -11,12 +13,13 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
-from app.auth import ApiError, enforce_csrf
+from app.auth import ApiError, enforce_csrf, public_user
 from app.clock import Clock, SystemClock
 from app.config import ROOT_DIR, Settings, get_settings
-from app.db import migrate
+from app.db import connect, migrate
 
 logger = logging.getLogger(__name__)
+LAUNCH_TOKEN = secrets.token_urlsafe(32)
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
@@ -85,6 +88,11 @@ class RequestSecurityMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         request = Request(scope)
+        port = (scope.get("server") or (None, request.app.state.settings.APP_PORT))[1]
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        hosts = [value.decode("latin-1").lower() for name, value in scope["headers"] if name.lower() == b"host"]
+        if len(hosts) != 1 or hosts[0] not in allowed:
+            return await error_response(400, "invalid_host", "Chỉ chấp nhận địa chỉ loopback của ứng dụng.")(scope, receive, send)
         limit = request.app.state.settings.upload_max_bytes
         try:
             declared = request.headers.get("content-length")
@@ -139,21 +147,25 @@ class RequestSecurityMiddleware:
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
-def create_app(settings: Settings | None = None, gemini_client: Any = None, clock: Clock | None = None, start_worker: bool = True, pool=None) -> FastAPI:
+def create_app(settings: Settings | None = None, gemini_client: Any = None, clock: Clock | None = None, start_worker: bool = True, pool=None, worker_lock: WorkerFileLock | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings or get_settings()
+        Settings.validate_host(app.state.settings.APP_HOST)
         app.state.clock = clock or SystemClock()
         app.state.gemini_client = gemini_client
         app.state.worker = None
         app.state.worker_running = False
         migrate(app.state.settings)
+        with closing(connect(app.state.settings)) as conn:
+            app.state.local_user = public_user(conn.execute("SELECT * FROM users WHERE username='local'").fetchone())
         from app.services.key_pool import KeyPool
         app.state.key_pool = pool if pool is not None else KeyPool.single(app.state.settings, gemini_client) if gemini_client is not None else KeyPool(app.state.settings)
-        lock = WorkerFileLock(app.state.settings.DATA_DIR / "worker.lock")
+        # Desktop hands over an already-held lock, closing the check/start race.
+        lock = worker_lock or WorkerFileLock(app.state.settings.DATA_DIR / "worker.lock")
         try:
             if start_worker:
-                if not lock.acquire():
+                if worker_lock is None and not lock.acquire():
                     logger.error("Worker lock held; refusing to start another worker")
                 else:
                     from app.services.queue import start_worker as start_queue_worker
@@ -164,9 +176,12 @@ def create_app(settings: Settings | None = None, gemini_client: Any = None, cloc
                         logger.info("Queue start hook is not implemented yet")
             yield
         finally:
-            if app.state.worker is not None:
-                app.state.worker.stop()
-            lock.release()
+            try:
+                if app.state.worker is not None:
+                    app.state.worker.stop()
+            finally:
+                app.state.worker_running = False
+                lock.release()
 
     app = FastAPI(title="Product Listing Generator", lifespan=lifespan, docs_url=None, redoc_url=None)
     # Supplied dependencies are also available to tests that inspect the factory.
@@ -174,6 +189,7 @@ def create_app(settings: Settings | None = None, gemini_client: Any = None, cloc
         app.state.settings = settings
     app.state.clock = clock or SystemClock()
     app.state.gemini_client = gemini_client
+    app.state.csrf_token = LAUNCH_TOKEN
     app.add_middleware(RequestSecurityMiddleware)
 
     @app.exception_handler(HTTPException)
@@ -199,6 +215,10 @@ def create_app(settings: Settings | None = None, gemini_client: Any = None, cloc
     from app.routes import admin, auth, exports, jobs, pages, products, quota
     for module in (auth, products, jobs, quota, exports, admin, pages):
         app.include_router(module.router)
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "worker_running": app.state.worker_running}
     app.mount("/static", StaticFiles(directory=str(ROOT_DIR / "app/static"), check_dir=False), name="static")
     return app
 

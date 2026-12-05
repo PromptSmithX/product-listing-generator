@@ -24,19 +24,17 @@ def test_jobs_api_safe_shape_and_confirmation(engine, staff_client):
     assert not engine.scalar('SELECT COUNT(*) FROM api_attempts')
 
 
-def test_staff_cannot_view_cancel_retry_other_jobs(engine,staff_client,second_staff_client):
-    actor=staff_client.get('/api/auth/me').json()['user']
-    product=engine.make_product(owner=actor)
-    body=dict(product_ids=[product],mode='generate_all',idempotency_key='private')
-    job=staff_client.post('/api/jobs',json=body).json()['items'][0]
-    assert second_staff_client.get('/api/jobs').json()['items']==[]
-    assert second_staff_client.get('/api/jobs/'+job['id']).status_code==404
-    assert second_staff_client.get('/api/jobs',params={'product_id':product}).status_code==404
-    assert second_staff_client.get('/api/jobs',params={'owner_id':actor['id']}).status_code==403
-    assert second_staff_client.post('/api/jobs/'+job['id']+'/cancel',json={}).status_code==404
-    assert second_staff_client.post('/api/jobs/'+job['id']+'/retry',json={'confirm_quota':True}).status_code==404
-    assert second_staff_client.post('/api/jobs',json=body).status_code==404
-    assert engine.row('jobs',job['id'])['state']=='queued'
+def test_local_user_can_read_cancel_retry_legacy_jobs(engine, staff_client):
+    product = engine.make_product()
+    job = engine.enqueue(product)
+    assert staff_client.get('/api/jobs').json()['total'] == 1
+    assert staff_client.get('/api/jobs/'+job['id']).status_code == 200
+    assert staff_client.get('/api/jobs', params={'product_id': product}).json()['total'] == 1
+    assert staff_client.post('/api/jobs/'+job['id']+'/cancel', json={}).status_code == 200
+    from app.db import tx_immediate
+    with tx_immediate(settings=engine.cfg) as conn:
+        conn.execute("UPDATE jobs SET state='failed' WHERE id=?", (job['id'],))
+    assert staff_client.post('/api/jobs/'+job['id']+'/retry', json={'confirm_quota':True}).status_code == 200
 
 
 def test_retry_confirmation_and_cumulative_attempts(engine,staff_client):
@@ -51,7 +49,7 @@ def test_retry_confirmation_and_cumulative_attempts(engine,staff_client):
 
 
 def test_invalid_body_and_csrf(engine,staff_client,client):
-    assert client.get('/api/jobs').status_code==401
+    assert client.get('/api/jobs').status_code==200
     actor=staff_client.get('/api/auth/me').json()['user']
     product=engine.make_product(owner=actor)
     body=dict(product_ids=[product],mode='generate_all',idempotency_key='invalid')

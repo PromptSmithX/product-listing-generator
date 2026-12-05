@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <script type="module" src="{{ url_for('static', path='desktop.js') }}"></script>
   <title>{% block title %}Product Listing Generator{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', path='app.css') }}">
   {% block scripts %}{% endblock %}
@@ -21,12 +23,15 @@
   </div>
   {% endif %}
   <div class="header-account">
+    <span id="key-badge" class="chip key-badge empty" title="Kéo thả file .txt chứa API key vào đây">0 key hoạt động</span>
+    <small id="key-hint">Kéo thả file .txt chứa API key vào đây</small>
     <span id="mock-badge" class="chip mock" {% if not mock %}hidden{% endif %}>MOCK MODE</span>
-    {% if user %}<span class="username">{{ user.username }}</span>{% if user.role == 'admin' %}<a href="/admin" class="nav-link">Admin</a>{% endif %}<button id="logout" class="quiet">Đăng xuất</button>{% endif %}
+    {% if user %}<span class="username">{{ user.username }}</span>{% if user.role == 'admin' %}<a href="/admin" class="nav-link">Admin</a>{% endif %}{% endif %}
   </div>
 </header>
 {% if user %}<div class="quota-strip"><span>Đặt lại quota: <time id="reset-local">—</time> <span class="muted">giờ máy · <time id="reset-pacific">—</time> Pacific</span></span><span id="queue-notice" role="status"></span></div>{% endif %}
 <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+<div id="key-drop-overlay" class="key-drop-overlay" hidden>Thả file .txt chứa API key để nạp</div>
 <main id="main">{% block content %}{% endblock %}</main>
 <dialog id="confirm-dialog" class="modal compact">
   <form method="dialog"><span class="eyebrow">XÁC NHẬN THAO TÁC</span><h2 id="confirm-title">Xác nhận</h2><p id="confirm-message"></p><div class="dialog-actions"><button value="cancel">Quay lại</button><button id="confirm-accept" class="primary" value="accept">Xác nhận</button></div></form>

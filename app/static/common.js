@@ -1,4 +1,4 @@
-let csrfToken = '';
+let csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
 let noticeTimer;
 export const $ = (id) => document.getElementById(id);
 export function node(tag, text, className) {
@@ -26,7 +26,6 @@ export async function api(path, options = {}) {
   const response = await fetch(path, { ...options, method, body, headers, credentials: 'same-origin', cache: 'no-store' });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    if (response.status === 401 && path !== '/api/auth/login') location.assign('/login');
     const error = new Error(data.error?.message || 'Không thể hoàn tất thao tác.');
     error.code = data.error?.code;
     error.status = response.status;
@@ -44,7 +43,6 @@ export function uploadForm(path, form, onProgress) {
     xhr.addEventListener('load', () => {
       if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
       else {
-        if (xhr.status === 401) location.assign('/login');
         const error = new Error(xhr.response?.error?.message || 'Không thể tải ảnh lên.');
         error.status = xhr.status;
         error.fileErrors = xhr.response?.error?.errors || [];
@@ -59,10 +57,6 @@ export function uploadForm(path, form, onProgress) {
 export async function session() {
   const data = await api('/api/auth/me');
   csrfToken = data.csrf_token;
-  $('logout')?.addEventListener('click', () => run(async () => {
-    await api('/api/auth/logout', { method: 'POST', body: {} });
-    location.assign('/login');
-  }));
   return data.user;
 }
 export function run(fn) {
@@ -91,7 +85,21 @@ export function localDate(value, pacific = false) {
     dateStyle: 'short', timeStyle: 'medium', ...(pacific ? { timeZone: 'America/Los_Angeles' } : {}),
   }).format(new Date(value));
 }
+export function renderKeyBadge(keys) {
+  const badge = $('key-badge');
+  if (!badge) return;
+  const active = keys.filter((key) => key.state === 'ready').length;
+  badge.textContent = `${active} key hoạt động`;
+  badge.classList.toggle('empty', active === 0);
+  if ($('key-hint')) $('key-hint').hidden = active > 0;
+  badge.title = active === 0 ? 'Kéo thả file .txt chứa API key vào đây' : 'Kéo thả file .txt để thêm API key';
+}
+export async function refreshKeys() {
+  const result = await api('/api/admin/apikey');
+  renderKeyBadge(result.keys);
+}
 export function renderQuota(quota) {
+  renderKeyBadge(quota.keys || []);
   $('header-rpm').textContent = quota.app_rpm;
   $('header-usage').textContent = `${quota.used_today + quota.external_used_adjustment}/${quota.app_rpd}`;
   $('header-queue').textContent = quota.queue_size;

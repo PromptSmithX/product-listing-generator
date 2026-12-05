@@ -1,6 +1,6 @@
-import { $, api, bind, busy, confirmAction, fillSelect, localDate, node, pollVisible, renderQuota, renderTable, run, session, tell } from './common.js';
+import { $, api, bind, busy, confirmAction, fillSelect, localDate, node, pollVisible, renderQuota, renderTable, run, session, tell, refreshKeys } from './common.js';
 
-const state = { tab: 'overview', usersPage: 1, exportsPage: 1, auditPage: 1, profiles: [], prompts: [], profile: null, passwordUser: null, testJob: null, imageJob: null };
+const state = { tab: 'overview', exportsPage: 1, auditPage: 1, profiles: [], prompts: [], profile: null, testJob: null, imageJob: null };
 const endpoint = (path) => `/api/admin/${path}`;
 const adminApi = (path, options) => api(endpoint(path), options);
 function mutation(path, body = {}, method = 'POST') { return adminApi(path, { method, body }); }
@@ -24,23 +24,6 @@ async function overview() {
   $('queue-counts').replaceChildren(...Object.entries(data.queue_counts).map(([key, count]) => node('span', `${key}: ${count}`, 'chip')));
   renderTable($('jobs-by-user'), [{ key: 'username', label: 'Tài khoản' }, { key: 'state', label: 'Trạng thái' }, { key: 'count', label: 'Số tác vụ' }], data.jobs_by_user);
   renderTable($('recent-errors'), [{ key: 'id', label: 'Tác vụ' }, { key: 'error_code', label: 'Mã lỗi' }, { key: 'error_message', label: 'Thông báo lỗi' }, { key: 'updated_at', label: 'Thời gian UTC' }], data.recent_errors);
-}
-async function users() {
-  const data = await adminApi(`users?page=${state.usersPage}`);
-  $('user-rows').replaceChildren(...data.items.map((user) => {
-    const row = node('tr');
-    const roleCell = node('td'); const role = node('select');
-    fillSelect(role, [{ value: 'staff', label: 'Nhân viên' }, { value: 'admin', label: 'Quản trị viên' }], (r) => r.value, (r) => r.label); role.value = user.role; role.setAttribute('aria-label', `Vai trò ${user.username}`);
-    role.addEventListener('change', () => run(async () => {
-      try { await mutation(`users/${encodeURIComponent(user.id)}`, { role: role.value }, 'PATCH'); await users(); }
-      catch (error) { role.value = user.role; throw error; }
-    })); roleCell.append(role);
-    const actions = node('td'); const lock = node('button', user.active ? 'Khóa' : 'Mở khóa');
-    lock.addEventListener('click', () => run(async () => { if (await confirmAction(user.active ? 'Khóa tài khoản?' : 'Mở khóa tài khoản?', user.username)) { await mutation(`users/${encodeURIComponent(user.id)}`, { active: !user.active }, 'PATCH'); await users(); } }));
-    const reset = node('button', 'Đổi mật khẩu', 'quiet'); reset.addEventListener('click', () => { state.passwordUser = user; $('password-user').textContent = user.username; $('password-form').reset(); $('password-dialog').showModal(); });
-    actions.append(lock, reset); row.append(node('td', user.username), roleCell, node('td', user.active ? 'Hoạt động' : 'Đã khóa'), actions); return row;
-  }));
-  paginate('users', data);
 }
 async function presets() {
   const [profiles, prompts] = await Promise.all([adminApi('presets'), adminApi('prompts')]);
@@ -87,6 +70,7 @@ async function settings() {
   $('adjustment-value').value = data.external_used_adjustment[quota.quota_date] || 0;
 }
 async function apikey() {
+  await refreshKeys();
   const result = await adminApi('apikey');
   $('apikey-status').textContent = `Đã cấu hình ${result.count} key · quota áp dụng riêng cho từng key`;
   const labels = { ready: 'Sẵn sàng', blocked: 'Đang chờ', disabled: 'Đã vô hiệu hóa' };
@@ -118,7 +102,7 @@ async function audit() {
   renderTable($('audit-table'), [{ key: 'created_at', label: 'Thời gian UTC' }, { key: 'actor_id', label: 'Người thực hiện' }, { key: 'action', label: 'Hành động' }, { key: 'entity_id', label: 'Đối tượng' }, { key: 'details', label: 'Chi tiết' }], data.items);
   paginate('audit', data);
 }
-const loaders = { overview, users, presets, settings, apikey, exports: exportsHistory, audit };
+const loaders = { overview, presets, settings, apikey, exports: exportsHistory, audit };
 async function switchTab(tab) {
   state.tab = tab;
   document.querySelectorAll('[data-tab]').forEach((button) => { const active = button.dataset.tab === tab; button.setAttribute('aria-selected', String(active)); button.tabIndex = active ? 0 : -1; });
@@ -150,18 +134,7 @@ async function initialize() {
   bind('pause-queue', async () => { await mutation('queue/pause'); await overview(); });
   bind('resume-queue', async () => { await mutation('queue/resume', { reset_circuit: false }); await overview(); });
   bind('reset-circuit', async () => { if (await confirmAction('Reset circuit breaker?', 'Chỉ reset bộ ngắt lỗi. Quota, backoff và trạng thái tạm dừng vẫn áp dụng.')) { await mutation('queue/reset-circuit'); await overview(); } });
-  form('create-user-form', async (event) => {
-    const data = new FormData(event.target);
-    try { await mutation('users', Object.fromEntries(data)); event.target.reset(); await users(); tell('Đã tạo tài khoản.'); }
-    finally { event.target.elements.password.value = ''; }
-  });
-  bind('close-password', () => { $('password-form').reset(); $('password-dialog').close(); });
-  $('password-dialog').addEventListener('close', () => $('password-form').reset());
-  form('password-form', async () => {
-    try { await mutation(`users/${encodeURIComponent(state.passwordUser.id)}/reset-password`, { password: $('reset-password').value }); $('password-dialog').close(); tell('Đã đặt lại mật khẩu và thu hồi phiên đăng nhập.'); }
-    finally { $('password-form').reset(); }
-  });
-  for (const kind of ['users', 'exports', 'audit']) for (const direction of ['prev', 'next']) bind(`${kind}-${direction}`, async () => { state[`${kind}Page`] += direction === 'prev' ? -1 : 1; await loaders[kind](); });
+  for (const kind of ['exports', 'audit']) for (const direction of ['prev', 'next']) bind(`${kind}-${direction}`, async () => { state[`${kind}Page`] += direction === 'prev' ? -1 : 1; await loaders[kind](); });
   bind('audit-refresh', async () => { state.auditPage = 1; await audit(); });
   bind('admin-profile', selectProfile, 'change'); bind('prompt-version', selectPrompt, 'change');
   bind('preview-prompt', previewPrompt);
@@ -229,4 +202,5 @@ async function initialize() {
   await overview();
   pollVisible(poll, false);
 }
+window.addEventListener('keys-changed', () => run(apikey));
 run(initialize);

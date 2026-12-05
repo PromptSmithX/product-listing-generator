@@ -17,12 +17,16 @@ def test_invalid_settings(values):
         Settings.for_tests(**values)
 
 
-def test_secret_required_even_when_mock(monkeypatch):
+def test_empty_or_missing_secret_is_generated(monkeypatch):
     monkeypatch.delenv("APP_SECRET_KEY", raising=False)
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None, GEMINI_MOCK=True)
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None, APP_SECRET_KEY=" ")
+    for values in ({}, {"APP_SECRET_KEY": " "}):
+        assert len(Settings(_env_file=None, **values).APP_SECRET_KEY.get_secret_value()) >= 48
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.2", "example.com", "127.0.0.1.evil"])
+def test_reject_non_loopback(host):
+    with pytest.raises(ValidationError, match="APP_HOST"):
+        Settings.for_tests(APP_HOST=host)
 
 
 def test_dotenv_exact_keys(tmp_path):
@@ -35,10 +39,9 @@ def test_dotenv_exact_keys(tmp_path):
 def test_override_and_secrets_redacted(settings):
     assert get_settings() is settings
     assert get_settings() is get_settings()
-    replacement = Settings.for_tests(GEMINI_API_KEY="must-not-leak", _cookie_secure=True)
+    replacement = Settings.for_tests(GEMINI_API_KEY="must-not-leak")
     override_settings(replacement)
     assert get_settings() is replacement
-    assert replacement.cookie_secure
     assert "must-not-leak" not in repr(replacement)
     assert "must-not-leak" not in replacement.model_dump_json()
     override_settings(settings)

@@ -34,7 +34,7 @@ def sanitize_cell(value: str) -> str:
 
 
 def select_export_rows(*, user: dict[str, Any], filters: dict[str, Any], settings: Settings) -> list[dict[str, Any]]:
-    owner = filters.get("owner_id") or user["id"]
+    owner = filters.get("owner_id") if user["role"] == "admin" else user["id"]
     if user["role"] != "admin" and filters.get("owner_id") is not None:
         raise ApiError(403, "forbidden", "Owner filter is restricted to administrators.")
     ids = filters.get("product_ids")
@@ -49,7 +49,7 @@ def select_export_rows(*, user: dict[str, Any], filters: dict[str, Any], setting
                    u.username, (SELECT original_name FROM product_images i WHERE i.product_id=p.id ORDER BY sort_order,id LIMIT 1) AS image_filename
                    FROM products p JOIN listing_revisions r ON r.id=p.current_revision_id JOIN users u ON u.id=p.owner_id WHERE 1=1"""
         params: list[Any] = []
-        if ids is None or filters.get("owner_id"):
+        if owner is not None:
             query += " AND p.owner_id=?"
             params.append(owner)
         if ids is not None:

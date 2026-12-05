@@ -1,99 +1,49 @@
-"""Shared Windows/POSIX startup preparation; no shell evaluation of dotenv values."""
+"""Bootstrap private local configuration without console prompts or a browser."""
 import argparse
-import getpass
-import os
-import re
-import secrets
 import shutil
 import sqlite3
 import sys
-import time
-import urllib.request
-import webbrowser
-from contextlib import closing
-from pathlib import Path
 
-from dotenv import dotenv_values
 from pydantic import ValidationError
 
-from app.cli import main as cli
 from app.config import Settings
-from app.db import connect
-from app.routes.admin import atomic_env_setting, restrict_key_file
+from app.paths import resource_path, user_dir
+from app.routes.admin import restrict_key_file
 
 
 def address(settings: Settings) -> tuple[str, int]:
-    if not re.fullmatch(r"[A-Za-z0-9.:-]+", settings.APP_HOST):
-        raise ValueError("Invalid bind host")
-    return settings.APP_HOST, settings.APP_PORT
+    return Settings.validate_host(settings.APP_HOST), settings.APP_PORT
 
 
 def prepare() -> int:
-    path = Path(".env")
+    path = user_dir() / ".env"
     if not path.exists():
-        shutil.copyfile(".env.example", path)
+        shutil.copyfile(resource_path(".env.example"), path)
         restrict_key_file(path)
-        print("Đã tạo .env từ cấu hình mẫu. Kiểm tra host và quota trong file này.")
-    values = dotenv_values(path)
-    if not (os.environ.get("APP_SECRET_KEY") or values.get("APP_SECRET_KEY") or "").strip():
-        atomic_env_setting(path, "APP_SECRET_KEY", secrets.token_urlsafe(48))
-        print("Đã tạo APP_SECRET_KEY trong .env. Giữ file này riêng tư.")
+        print("Đã tạo .env từ cấu hình mẫu.")
     settings = Settings()
     address(settings)
-    if not settings.GEMINI_MOCK and not settings.api_keys() and sys.stdin.isatty():
-        # getpass must never fall back to an echoed console read.
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            value = getpass.getpass("Dán GEMINI_API_KEY rồi Enter (gõ M để chạy chế độ MOCK thử nghiệm):").strip()
-        if value.upper() == "M":
-            atomic_env_setting(path, "GEMINI_MOCK", "1")
-            settings = Settings(GEMINI_MOCK=True)
-        elif value:
-            atomic_env_setting(path, "GEMINI_API_KEY", value)
-            settings = Settings(GEMINI_API_KEY=value)
     if settings.GEMINI_MOCK:
         print("MOCK MODE: Gemini thử nghiệm offline, dùng database mock.sqlite3 riêng.")
     elif not settings.api_keys():
-        print("Chưa có API key. Bạn có thể thêm key sau trong Quản trị → API key; hàng đợi sẽ chờ.")
-    return 0
-
-
-def ensure_admin(settings: Settings) -> int:
-    with closing(connect(settings)) as conn:
-        exists = conn.execute("SELECT 1 FROM users WHERE role='admin' AND active=1").fetchone()
-    if not exists:
-        print("Chưa có quản trị viên hoạt động. Đang mở bước tạo tài khoản admin (tương tác).", flush=True)
-        return cli(["create-admin"])
+        print("Kéo thả file .txt chứa API key vào cửa sổ để bắt đầu.")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "admin", "address", "browser"))
+    parser.add_argument("command", choices=("prepare", "address"))
     command = parser.parse_args().command
     try:
         if command == "prepare":
             return prepare()
-        settings = Settings()
-        if command == "admin":
-            return ensure_admin(settings)
-        host, port = address(settings)
-        if command == "address":
-            print(host, port)
-        else:
-            host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
-            url = f"http://{'[' + host + ']' if ':' in host else host}:{port}/"
-            for _ in range(30):
-                try:
-                    with urllib.request.urlopen(url + "login", timeout=1):
-                        webbrowser.open(url)
-                    break
-                except OSError:
-                    time.sleep(0.5)
+        print(*address(Settings()))
         return 0
-    except (ValidationError, ValueError, OSError, EOFError, sqlite3.Error, getpass.GetPassWarning) as exc:
-        print(f"Khởi động dừng ({type(exc).__name__}). Kiểm tra .env, quyền ghi file và thông tin admin.", file=sys.stderr)
+    except (ValidationError, ValueError, OSError, sqlite3.Error) as exc:
+        if isinstance(exc, ValidationError) and any(error["loc"] == () for error in exc.errors()):
+            print("APP_HOST phải là địa chỉ loopback; kiểm tra giới hạn quota trong .env.", file=sys.stderr)
+        else:
+            print(f"Khởi động dừng ({type(exc).__name__}). Kiểm tra .env và quyền ghi file.", file=sys.stderr)
         return 1
 
 

@@ -6,32 +6,17 @@ from types import SimpleNamespace
 import pytest
 from dotenv import dotenv_values
 
-from app.auth import authenticate, verify_password
 from app.db import connect, tx_immediate
 from app.routes import admin
 
 
 ROUTES = [
-    ("GET", "/users"), ("POST", "/users"), ("PATCH", "/users/unknown"),
-    ("POST", "/users/unknown/reset-password"), ("GET", "/settings"), ("PATCH", "/settings"),
+    ("GET", "/settings"), ("PATCH", "/settings"),
     ("GET", "/presets"), ("POST", "/presets"), ("GET", "/prompts"), ("POST", "/prompts"),
     ("POST", "/prompts/preview"), ("POST", "/prompts/import"), ("POST", "/prompts/unknown/rollback"),
     ("GET", "/apikey"), ("PUT", "/apikey"), ("POST", "/queue/pause"), ("POST", "/queue/resume"),
     ("POST", "/queue/reset-circuit"), ("POST", "/test-api"), ("GET", "/audit"), ("GET", "/exports"), ("GET", "/overview"),
 ]
-
-
-@pytest.mark.parametrize("method,path", ROUTES)
-def test_every_admin_endpoint_requires_role(staff_client, method, path):
-    response = staff_client.request(method, "/api/admin" + path, **({"json": {}} if method != "GET" else {}))
-    assert response.status_code == 403, response.text
-    assert response.json()["error"]["code"] == "admin_required"
-
-
-def test_all_admin_endpoints_require_session(client):
-    for method, path in ROUTES:
-        response = client.request(method, "/api/admin" + path, **({"json": {}} if method != "GET" else {}))
-        assert response.status_code == 401
 
 
 def test_every_admin_mutation_requires_csrf(admin_client):
@@ -45,36 +30,9 @@ def test_every_admin_mutation_requires_csrf(admin_client):
     admin_client.headers["X-CSRF-Token"] = saved
 
 
-def test_create_update_and_reset_user(admin_client, settings, fake_clock):
-    secret = "my-password-secret-123"
-    response = admin_client.post("/api/admin/users", json={"username": "  NewStaff ", "password": secret, "role": "staff"})
-    assert response.status_code == 201
-    user = response.json()
-    assert user["username"] == "newstaff"
-    assert set(user) == {"id", "username", "role", "active"}
-    assert admin_client.post("/api/admin/users", json={"username": "newstaff", "password": secret}).status_code == 409
-    assert admin_client.patch(f"/api/admin/users/{user['id']}", json={"role": "admin"}).json()["role"] == "admin"
-    _, _, _ = authenticate("newstaff", secret, "127.0.0.1", settings=settings, clock=fake_clock)
-    authenticate("newstaff", secret, "127.0.0.2", settings=settings, clock=fake_clock)
-    new_secret = "replacement-password-456"
-    assert admin_client.post(f"/api/admin/users/{user['id']}/reset-password", json={"password": new_secret}).json() == {"ok": True}
-    with closing(connect(settings)) as conn:
-        row = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
-        assert verify_password(new_secret, row["password_hash"])
-        assert conn.execute("SELECT count(*) FROM sessions WHERE user_id=? AND revoked_at IS NULL", (user["id"],)).fetchone()[0] == 0
-    assert admin_client.patch(f"/api/admin/users/{user['id']}", json={"active": False}).json()["active"] is False
-    assert admin_client.patch(f"/api/admin/users/{user['id']}", json={"active": True}).json()["active"] is True
-    audit = admin_client.get("/api/admin/audit").text
-    assert secret not in audit and new_secret not in audit and "password_hash" not in audit
-
-
-def test_admin_guardrails_and_unknown_user(admin_client):
-    user = admin_client.get("/api/auth/me").json()["user"]
-    assert admin_client.patch(f"/api/admin/users/{user['id']}", json={"active": False}).json()["error"]["code"] == "self_disable"
-    assert admin_client.patch(f"/api/admin/users/{user['id']}", json={"role": "staff"}).json()["error"]["code"] == "last_admin"
-    assert admin_client.patch("/api/admin/users/missing", json={"active": False}).status_code == 404
-    assert admin_client.post("/api/admin/users/missing/reset-password", json={"password": "long-enough-password"}).status_code == 404
-    assert admin_client.patch(f"/api/admin/users/{user['id']}", json={"role": None}).status_code == 422
+def test_user_management_removed(admin_client):
+    for method, path in (("GET", "/users"), ("POST", "/users"), ("PATCH", "/users/unknown"), ("POST", "/users/unknown/reset-password")):
+        assert admin_client.request(method, "/api/admin" + path).status_code == 404
 
 
 @pytest.mark.parametrize("changes", [
@@ -274,9 +232,9 @@ def test_overview_delegates_to_limiter_and_exports_audit_paginate(admin_client, 
     assert response.json()["quota"]["remaining_today"] == 45
     assert calls
     assert admin_client.get("/api/admin/exports").json()["items"] == []
-    assert admin_client.get("/api/admin/users?page_size=1").json()["total"] == 1
+    assert admin_client.get("/api/admin/users?page_size=1").status_code == 404
     assert admin_client.get("/api/admin/audit?action=missing").json()["total"] == 0
-    assert admin_client.get("/api/admin/users?page=0").status_code == 422
+    assert admin_client.get("/api/admin/exports?page=0").status_code == 422
 
 
 def test_overview_includes_redacted_job_diagnostic(admin_client, settings, fake_clock, fake_gemini):
