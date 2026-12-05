@@ -36,7 +36,6 @@ def test_desktop_real_server_start_close_and_release(settings, dev):
             assert client.post('/api/keys/missing/reset', json={}, headers={'X-CSRF-Token': me['csrf_token']}).status_code == 404
             assert 'data-desktop="true"' in client.get('/').text
             assert not client.cookies
-        closed.callback()
 
     with closing(socket.socket()) as reservation:
         reservation.bind(('127.0.0.1', 0))
@@ -67,12 +66,23 @@ def test_second_instance_friendly_message(settings, monkeypatch):
     assert 'đang chạy' in messages[0]
 
 
-def test_window_failure_stops_server_and_worker(settings):
+@pytest.mark.parametrize('stage', ['create', 'start'])
+def test_window_failure_keeps_server_until_fallback_dialog_closed(settings, monkeypatch, caplog, stage):
+    opened = []
+    monkeypatch.setattr(desktop.webbrowser, 'open', opened.append)
+
     def fail(*args, **kwargs):
         raise RuntimeError('Window failed')
 
-    with pytest.raises(RuntimeError, match='Window failed'):
-        desktop.run_desktop(settings, webview_module=SimpleNamespace(create_window=fail))
+    def dialog(message):
+        assert 'Đang chạy' in message and desktop.IT_HELP in message
+        assert 'Window failed' in caplog.text
+        with httpx.Client(base_url=opened[0], trust_env=False) as client:
+            assert client.get('/api/health').json()['worker_running']
+
+    monkeypatch.setattr(desktop, 'show_message', dialog)
+    gui = SimpleNamespace(create_window=fail if stage == 'create' else lambda *a, **k: SimpleNamespace(), start=fail)
+    assert desktop.run_desktop(settings, webview_module=gui) == 0
     assert not any(t.name in {'desktop-server', 'listing-worker'} for t in threading.enumerate())
     lock = WorkerFileLock(settings.DATA_DIR / 'worker.lock')
     assert lock.acquire()

@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 
 import uvicorn
 
@@ -19,6 +20,29 @@ from app.main import LAUNCH_TOKEN, WorkerFileLock, create_app
 from app.startup_logging import desktop_output, exception_detail, redact, safe_print
 
 TITLE = "Product Listing Generator"
+APP_MUTEX = "ProductListingGenerator.Desktop.1"
+IT_HELP = "Gửi file data\\logs\\desktop.log cho IT"
+
+
+@contextmanager
+def installer_mutex():
+    """Let Inno Setup refuse upgrades/uninstall while this process is alive."""
+    handle = None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.CreateMutexW(None, False, APP_MUTEX)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        if handle:
+            kernel.CloseHandle(handle)
 
 
 class DesktopServer(uvicorn.Server):
@@ -100,18 +124,26 @@ def run_desktop(settings: Settings, *, dev: bool = False, port: int | None = Non
             time.sleep(.05)
         else:
             raise RuntimeError("Máy chủ cục bộ khởi động quá lâu.")
-        if webview_module is None:
-            import webview as webview_module
-        window = webview_module.create_window(TITLE, url, width=1400, height=900)
+        try:
+            if webview_module is None:
+                import webview as webview_module
+            webview_module.create_window(TITLE, url, width=1400, height=900)
 
-        def closed():
-            server.should_exit = True
-
-        window.events.closed += closed
-        options = {"debug": dev}
-        if os.name == "nt":
-            options["gui"] = "edgechromium"
-        webview_module.start(**options)
+            # start() owns the GUI loop and returns when the window closes.
+            # Stop the server in finally, so a failed GUI cannot stop fallback.
+            options = {"debug": dev}
+            if os.name == "nt":
+                options["gui"] = "edgechromium"
+            webview_module.start(**options)
+        except (Exception, SystemExit) as exc:
+            logging.getLogger(__name__).error("Desktop webview failed: %s", redact(exception_detail(exc), settings, (LAUNCH_TOKEN,)))
+            try:
+                webbrowser.open(url)
+            except Exception as browser_exc:
+                logging.getLogger(__name__).error("Browser fallback failed: %s", redact(exception_detail(browser_exc), settings, (LAUNCH_TOKEN,)))
+            show_message("Không mở được cửa sổ WebView2. Ứng dụng đã mở trong trình duyệt.\n"
+                         f"Nếu trình duyệt chưa mở, truy cập {url}\n{IT_HELP}\n\n"
+                         "Đang chạy – bấm OK để thoát. Giữ hộp thoại này mở khi sử dụng.")
         return 0
     finally:
         if server is not None:
@@ -127,10 +159,10 @@ def run_desktop(settings: Settings, *, dev: bool = False, port: int | None = Non
 def main(argv: list[str] | None = None) -> int:
     # Configure before argparse/prepare can write to redirected or absent streams.
     try:
-        with desktop_output(tokens=(LAUNCH_TOKEN,)) as diagnostics:
+        with desktop_output(tokens=(LAUNCH_TOKEN,)) as diagnostics, installer_mutex():
             return desktop_main(argv, diagnostics)
     except OSError:
-        show_message("Không thể ghi data/logs/desktop.log. Kiểm tra quyền ghi thư mục ứng dụng.")
+        show_message(f"Không thể ghi data/logs/desktop.log. Kiểm tra quyền ghi thư mục ứng dụng.\n{IT_HELP}")
         return 1
 
 
@@ -138,20 +170,32 @@ def desktop_main(argv, diagnostics) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dev", action="store_true")
     parser.add_argument("--port", type=int)
+    parser.add_argument("--self-check", action="store_true", help="Offline frozen dependency and TLS check; does not load .env")
+    parser.add_argument("--self-check-output", type=str)
     args = parser.parse_args(argv)
     if args.dev:
         logging.getLogger().setLevel(logging.DEBUG)
     try:
+        if args.self_check:
+            from app.frozen_check import self_check
+            import json
+            from pathlib import Path
+            result = self_check()
+            if args.self_check_output:
+                Path(args.self_check_output).write_text(json.dumps(result, indent=2), encoding="utf-8")
+            return 0
         prepare()
         settings = Settings()
         diagnostics.settings = settings
         return run_desktop(settings, dev=args.dev, port=args.port)
     except Exception as exc:
         logging.getLogger(__name__).error("Desktop startup failed: %s", redact(exception_detail(exc), diagnostics.settings, (LAUNCH_TOKEN,)))
+        if args.self_check:
+            return 1
         message = "Không thể mở ứng dụng. Kiểm tra quyền ghi thư mục, port và Edge WebView2 Runtime."
         if isinstance(exc, ValueError):
             message = "Kiểm tra .env: APP_HOST phải là loopback (127.0.0.1, localhost, ::1), port và quota phải hợp lệ."
-        show_message(message)
+        show_message(message + "\n" + IT_HELP)
         return 1
 
 

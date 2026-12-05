@@ -28,6 +28,8 @@ def test_first_run_without_prompts_or_keys(startup, capsys):
     path = directory / '.env'
     assert secured == [path]
     assert dotenv_values(path)['GEMINI_API_KEY'] == ''
+    assert len(dotenv_values(path)['APP_SECRET_KEY']) >= 48
+    assert all((directory / name).is_dir() for name in ('data', 'data/logs', 'exports'))
     assert 'Kéo thả' in capsys.readouterr().out
     before = path.read_bytes()
     assert launcher.prepare() == 0
