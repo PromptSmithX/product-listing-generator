@@ -1,14 +1,16 @@
 """Bootstrap private local configuration without console prompts or a browser."""
 import argparse
+import secrets
 import shutil
 import sqlite3
 import sys
 
 from pydantic import ValidationError
+from dotenv import dotenv_values
 
 from app.config import Settings
 from app.paths import resource_path, user_dir
-from app.services.env_file import restrict_key_file
+from app.services.env_file import atomic_env_setting, restrict_key_file
 from app.startup_logging import safe_print
 
 
@@ -22,8 +24,12 @@ def prepare() -> int:
         shutil.copyfile(resource_path(".env.example"), path)
         restrict_key_file(path)
         safe_print("Đã tạo .env từ cấu hình mẫu.")
+    if not (dotenv_values(path).get("APP_SECRET_KEY") or "").strip():
+        atomic_env_setting(path, "APP_SECRET_KEY", secrets.token_urlsafe(48))
     settings = Settings()
     address(settings)
+    for directory in (settings.DATA_DIR, settings.DATA_DIR / "logs", user_dir() / "exports"):
+        directory.mkdir(parents=True, exist_ok=True)
     if settings.GEMINI_MOCK:
         safe_print("MOCK MODE: Gemini thử nghiệm offline, dùng database mock.sqlite3 riêng.")
     elif not settings.api_keys():

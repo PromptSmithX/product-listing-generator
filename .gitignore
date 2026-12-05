@@ -11,3 +11,7 @@ __pycache__/
 *.sqlite3-*
 .pytest_cache/
 *.log
+dist/
+build/
+.venv-build/
+packaging/vendor/

@@ -3,6 +3,7 @@ import copy
 import json
 import re
 import time
+import sys
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from collections import deque
@@ -166,10 +167,16 @@ class RealGeminiClient:
         from google.genai import types
 
         self.model = settings.GEMINI_MODEL
+        transport_options = {}
+        if getattr(sys, "frozen", False):
+            import certifi
+            import ssl
+            context = ssl.create_default_context(cafile=certifi.where())
+            transport_options = {"client_args": {"verify": context}, "async_client_args": {"verify": context}}
         self.client = genai.Client(
             api_key=api_key if api_key is not None else settings.GEMINI_API_KEY.get_secret_value(),
             http_options=types.HttpOptions(timeout=int(settings.REQUEST_TIMEOUT_SECONDS * 1000),
-                                           retry_options=types.HttpRetryOptions(attempts=1)),
+                                           retry_options=types.HttpRetryOptions(attempts=1), **transport_options),
         )
 
     def generate(self, *, system_prompt: str, task_data: dict[str, Any], images: list[tuple[bytes, str]], refresh: bool) -> GeminiResult:

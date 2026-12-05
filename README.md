@@ -2,9 +2,17 @@
 
 Ứng dụng desktop chạy trên máy công ty, không cần đăng nhập. Từ mỗi ảnh, ứng dụng tạo tiêu đề, mô tả và từ khóa bằng tiếng Anh. Giao diện hướng dẫn bằng tiếng Việt.
 
-## Dành cho nhân viên: 3 bước
+## Cài cho nhân viên
 
-Nhấp đúp **start.bat** để mở ứng dụng trên Windows. Máy cần Python từ 3.12 và Edge WebView2 Runtime; lần đầu script tự chuẩn bị môi trường chạy.
+Chạy **ProductListingGenerator-Setup-1.0.0.exe** trên Windows 10/11 x64 có Internet. Không cần cài Python hay quyền quản trị. Bộ cài tự cài Edge WebView2 nếu máy chưa có. Vì bộ cài chưa ký số, Windows SmartScreen có thể hiện cảnh báo: chọn **More info → Run anyway** khi nhận bộ cài từ IT.
+
+Sau khi cài, chọn **Mở ứng dụng**, hoặc dùng biểu tượng **Trợ lý nội dung sản phẩm** trên Desktop/Start Menu. Lần đầu mở, ứng dụng tự tạo cấu hình và dữ liệu; chưa có API key vẫn mở được giao diện. Nếu WebView2 không mở được, ứng dụng mở trình duyệt: giữ hộp thoại **Đang chạy – bấm OK để thoát** mở trong lúc dùng, bấm OK khi muốn thoát.
+
+Mặc định chương trình ở `%LOCALAPPDATA%\Programs\ProductListingGenerator`. File `.env` chứa API key, thư mục `data` chứa dữ liệu/ảnh/log và `exports` chứa Excel đều nằm cạnh exe. Giữ kín `.env`; sao lưu cả `.env`, `data` và `exports` khi đã đóng ứng dụng. Khi báo lỗi, **Gửi file data\logs\desktop.log cho IT**.
+
+Để cập nhật, đóng ứng dụng rồi chạy Setup phiên bản mới vào cùng thư mục; API key, dữ liệu và Excel được giữ nguyên. Gỡ ứng dụng qua Windows **Settings → Apps**; mặc định giữ dữ liệu. Chỉ chọn **Yes/Có** cho câu hỏi **Xoá cả dữ liệu và API key?** nếu muốn xóa luôn chúng. Gỡ cài đặt im lặng luôn giữ dữ liệu. Cài lại vào cùng thư mục sẽ dùng lại key và dữ liệu đã giữ.
+
+## Sử dụng: 3 bước
 
 1. **Thêm API key:** kéo file `.txt` chứa key vào ô API key, hoặc bấm **Chọn file .txt**. Có thể thả file `.txt` ở bất kỳ đâu trong cửa sổ. Mỗi dòng một key; ứng dụng bỏ qua key trùng và báo dòng không hợp lệ. Danh sách chỉ hiện bốn ký tự cuối, trạng thái và nút xóa. Không chia sẻ file key hay `.env`.
 2. **Chọn ảnh:** kéo ảnh hoặc thư mục ảnh vào ô ảnh, hoặc bấm **Chọn ảnh / Chọn thư mục**. Mỗi ảnh là một sản phẩm. Chọn **Loại sản phẩm** như Mug, Hoodie hoặc để **Auto** để tự nhận diện. PNG, JPEG và WEBP tĩnh được hỗ trợ; ảnh lỗi được báo riêng.
@@ -28,7 +36,27 @@ Nhấp đúp **dev.bat** trên Windows để mở desktop kèm DevTools và log 
 .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8765
 ```
 
-Chỉ chạy một instance cho mỗi DATA_DIR; không dùng nhiều workers hoặc `--reload`. Linux/macOS có `start.sh`, cần desktop và runtime tương thích pywebview (GTK/WebKit hoặc Qt trên Linux). Hướng dẫn đóng gói PyInstaller ở [T9_DELIVERY.md](docs/T9_DELIVERY.md); chưa tạo bản exe trong repo.
+Chỉ chạy một instance cho mỗi DATA_DIR; không dùng nhiều workers hoặc `--reload`. `start.bat` dành cho chạy source, cần Python 3.12 trở lên; nhân viên dùng Setup. Linux/macOS có `start.sh`, cần desktop và runtime tương thích pywebview (GTK/WebKit hoặc Qt trên Linux).
+
+## Build bộ cài
+
+Trên Windows x64, cài Python 3.14 x64 kèm Python launcher và Inno Setup 6 (`winget install JRSoftware.InnoSetup --scope user`). Từ repo chạy:
+
+```bat
+build.bat
+```
+
+Lệnh tạo `.venv-build`, cài requirements và PyInstaller mới nhất, chạy toàn bộ pytest offline, tải bootstrapper WebView2 chính thức vào `packaging/vendor` và xác minh chữ ký Microsoft, tạo icon/version info, build app onedir/windowed rồi chạy frozen self-check TLS/import trước khi đóng gói Inno. Kết quả ở `dist/ProductListingGenerator-Setup-<version>.exe`; app portable nằm trong `dist/ProductListingGenerator` (phải giữ nguyên cả thư mục). Version chỉ sửa tại `app/__init__.py`.
+
+Đã xác minh với Python 3.14.2, PyInstaller 6.22.3 và pythonnet 3.2.1; không cần hạ Python. Nếu một môi trường khác có lỗi hỗ trợ Python mới, tạo lại riêng `.venv-build` bằng `py -3.13 -m venv .venv-build` (hoặc 3.12) rồi chạy `build.bat`; môi trường chạy source không bị thay đổi. Nếu thiếu ISCC, script in lệnh `winget install JRSoftware.InnoSetup`. Không commit `dist`, `build`, `.venv-build`, bootstrapper hay file `.env`.
+
+Kiểm tra bộ cài thật trên Windows (cài vào thư mục tạm, dùng key giả và mock, không đọc `.env` repo):
+
+```powershell
+.venv-build\Scripts\python.exe scripts\verify_installer.py
+```
+
+Script kiểm tra mở lần đầu không key, PATH chỉ có Windows, ingest có launch token, hai ảnh → tạo nội dung → Excel, thông báo mở trùng, nâng cấp, gỡ im lặng và cài lại giữ dữ liệu. Evidence ở `.pytest_cache/t11-artifacts`; bản cài thử trong `%TEMP%\PLG-T11-*` được giữ để IT kiểm tra. Chi tiết tại [T11_DELIVERY.md](docs/T11_DELIVERY.md).
 
 ## Cấu hình và dữ liệu
 
