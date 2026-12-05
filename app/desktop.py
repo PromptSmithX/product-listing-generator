@@ -15,7 +15,8 @@ import uvicorn
 from app.config import Settings
 from app.db import migrate
 from app.launcher import prepare
-from app.main import WorkerFileLock, create_app
+from app.main import LAUNCH_TOKEN, WorkerFileLock, create_app
+from app.startup_logging import desktop_output, exception_detail, redact, safe_print
 
 TITLE = "Product Listing Generator"
 
@@ -44,7 +45,7 @@ def show_message(message: str) -> None:
             finally:
                 root.destroy()
         except Exception:
-            print(message, file=sys.stderr)
+            safe_print(message, error=True)
 
 
 def run_desktop(settings: Settings, *, dev: bool = False, port: int | None = None,
@@ -77,6 +78,7 @@ def run_desktop(settings: Settings, *, dev: bool = False, port: int | None = Non
             try:
                 server.run(sockets=[sock])
             except BaseException as exc:
+                logging.getLogger(__name__).error("Desktop server failed: %s", redact(exception_detail(exc), settings, (LAUNCH_TOKEN,)))
                 failures.append(type(exc).__name__)
 
         thread = threading.Thread(target=serve, name="desktop-server", daemon=False)
@@ -122,16 +124,29 @@ def run_desktop(settings: Settings, *, dev: bool = False, port: int | None = Non
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Configure before argparse/prepare can write to redirected or absent streams.
+    try:
+        with desktop_output(tokens=(LAUNCH_TOKEN,)) as diagnostics:
+            return desktop_main(argv, diagnostics)
+    except OSError:
+        show_message("Không thể ghi data/logs/desktop.log. Kiểm tra quyền ghi thư mục ứng dụng.")
+        return 1
+
+
+def desktop_main(argv, diagnostics) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dev", action="store_true")
     parser.add_argument("--port", type=int)
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.dev else logging.WARNING)
+    if args.dev:
+        logging.getLogger().setLevel(logging.DEBUG)
     try:
         prepare()
-        return run_desktop(Settings(), dev=args.dev, port=args.port)
+        settings = Settings()
+        diagnostics.settings = settings
+        return run_desktop(settings, dev=args.dev, port=args.port)
     except Exception as exc:
-        # Configuration/provider exceptions can carry secrets; show a bounded hint.
+        logging.getLogger(__name__).error("Desktop startup failed: %s", redact(exception_detail(exc), diagnostics.settings, (LAUNCH_TOKEN,)))
         message = "Không thể mở ứng dụng. Kiểm tra quyền ghi thư mục, port và Edge WebView2 Runtime."
         if isinstance(exc, ValueError):
             message = "Kiểm tra .env: APP_HOST phải là loopback (127.0.0.1, localhost, ::1), port và quota phải hợp lệ."

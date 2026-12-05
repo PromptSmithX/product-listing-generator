@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from app.config import Settings
 from app.paths import resource_path, user_dir
 from app.routes.admin import restrict_key_file
+from app.startup_logging import safe_print
 
 
 def address(settings: Settings) -> tuple[str, int]:
@@ -20,13 +21,13 @@ def prepare() -> int:
     if not path.exists():
         shutil.copyfile(resource_path(".env.example"), path)
         restrict_key_file(path)
-        print("Đã tạo .env từ cấu hình mẫu.")
+        safe_print("Đã tạo .env từ cấu hình mẫu.")
     settings = Settings()
     address(settings)
     if settings.GEMINI_MOCK:
-        print("MOCK MODE: Gemini thử nghiệm offline, dùng database mock.sqlite3 riêng.")
+        safe_print("MOCK MODE: Gemini thử nghiệm offline, dùng database mock.sqlite3 riêng.")
     elif not settings.api_keys():
-        print("Kéo thả file .txt chứa API key vào cửa sổ để bắt đầu.")
+        safe_print("Kéo thả file .txt chứa API key vào cửa sổ để bắt đầu.")
     return 0
 
 
@@ -37,13 +38,14 @@ def main() -> int:
     try:
         if command == "prepare":
             return prepare()
-        print(*address(Settings()))
+        host, port = address(Settings())
+        safe_print(f"{host} {port}")
         return 0
     except (ValidationError, ValueError, OSError, sqlite3.Error) as exc:
         if isinstance(exc, ValidationError) and any(error["loc"] == () for error in exc.errors()):
-            print("APP_HOST phải là địa chỉ loopback; kiểm tra giới hạn quota trong .env.", file=sys.stderr)
+            safe_print("APP_HOST phải là địa chỉ loopback; kiểm tra giới hạn quota trong .env.", error=True)
         else:
-            print(f"Khởi động dừng ({type(exc).__name__}). Kiểm tra .env và quyền ghi file.", file=sys.stderr)
+            safe_print(f"Khởi động dừng ({type(exc).__name__}). Kiểm tra .env và quyền ghi file.", error=True)
         return 1
 
 

@@ -1,5 +1,30 @@
 # T9 delivery: local desktop, launch protection and portable paths
 
+## Follow-up: redirected and windowed startup output
+
+Desktop startup now configures existing stdout/stderr as UTF-8 with replacement
+errors before parsing arguments or preparing the environment. Missing streams
+are directed to `user_dir()/data/logs/desktop.log`, and Python logging also writes
+to that UTF-8 file. Standalone launcher output tolerates cp1252 and absent streams.
+Startup and server-thread failures record their exception type, sanitized message
+and source locations before the friendly dialog. Configured keys, the legacy
+secret, launch token and recognized credential patterns are redacted; Pydantic
+validation diagnostics omit settings inputs. Source lines and locals are omitted.
+
+Follow-up checks (no real environment file or Gemini calls):
+
+```text
+.venv\Scripts\python.exe -m pytest -q
+373 passed, 1 skipped, 1 warning in 57.77s
+
+.venv\Scripts\python.exe scripts\verify_windows_startup.py
+passed: true; cases: 3; dev_mode: true; non_loopback_rejected: true
+```
+
+New regression cases exercise prepare with cp1252 stdout and stdout=None,
+desktop.main with redirected and missing streams, UTF-8 file logging, sanitized
+failure records before the dialog, and validation errors without secret inputs.
+
 ## Desktop and local identity
 
 `python -m app.desktop [--dev] [--port N]` runs .env preparation and migrations,

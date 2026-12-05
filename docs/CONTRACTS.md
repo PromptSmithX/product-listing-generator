@@ -130,6 +130,13 @@ releases the lock. Lock contention shows a friendly Vietnamese message. --dev
 sets debug logs and pywebview debug. Browser debugging still works with a single
 Uvicorn process on loopback. No executable is built for T9.
 
+Before preparation, desktop.main configures stdout/stderr as UTF-8 with replacement
+errors; absent streams and Python logging write to user_dir()/data/logs/desktop.log.
+The standalone launcher uses encoding-safe output and the same fallback path.
+Startup failures log sanitized exception messages and source locations before the
+dialog, excluding Pydantic settings inputs, traceback source lines and locals.
+Configured secrets and credential patterns are redacted from the diagnostic file.
+
 All templates load static/desktop.js. Window drag events show a pointer-transparent
 overlay; only .txt drops call /api/admin/apikeys/ingest using file.text(). Mixed
 image/text drops still upload images in the image zone. The toast is

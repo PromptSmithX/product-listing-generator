@@ -11,6 +11,7 @@ from app.config import ROOT_DIR
 def startup(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, 'user_dir', lambda: tmp_path)
     monkeypatch.setattr('app.config.user_dir', lambda: tmp_path)
+    monkeypatch.setattr('app.startup_logging.user_dir', lambda: tmp_path)
     for name in ('GEMINI_API_KEY', 'GEMINI_API_KEYS', 'GEMINI_MOCK', 'APP_SECRET_KEY', 'APP_HOST', 'APP_PORT'):
         monkeypatch.delenv(name, raising=False)
     sample = tmp_path / 'sample.env'
@@ -37,6 +38,23 @@ def test_existing_mock_kept(startup, capsys):
     (startup[0] / '.env').write_text('GEMINI_MOCK=1\n', encoding='utf-8')
     assert launcher.prepare() == 0
     assert 'MOCK MODE' in capsys.readouterr().out
+
+
+def test_prepare_with_cp1252_stdout(startup, monkeypatch):
+    import io
+    (startup[0] / '.env').write_text('GEMINI_MOCK=1\n', encoding='utf-8')
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding='cp1252')
+    monkeypatch.setattr(launcher.sys, 'stdout', stream)
+    assert launcher.prepare() == 0
+    assert b'MOCK MODE' in buffer.getvalue()
+
+
+def test_prepare_without_stdout(startup, monkeypatch):
+    monkeypatch.setattr(launcher.sys, 'stdout', None)
+    assert launcher.prepare() == 0
+    text = (startup[0] / 'data/logs/desktop.log').read_text(encoding='utf-8')
+    assert 'Đã tạo .env' in text and 'Kéo thả' in text
 
 
 def test_invalid_host_friendly_error(startup, monkeypatch, capsys):

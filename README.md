@@ -24,6 +24,8 @@ Tạo file `keys.txt`, mỗi dòng một Gemini API key, rồi **kéo thả file
 
 `.env` và `DATA_DIR` tương đối nằm cạnh exe khi đóng gói, hoặc ở thư mục repo khi chạy source, độc lập với thư mục hiện tại. `APP_HOST` chỉ nhận loopback. `APP_SECRET_KEY` có thể để trống, ứng dụng tự sinh giá trị trong bộ nhớ; token bảo vệ thao tác ghi được tạo mới mỗi lần chạy.
 
+Nhật ký desktop nằm tại `data/logs/desktop.log` cạnh exe (hoặc trong repo khi chạy source), kể cả khi không có cửa sổ console. Nếu khởi động thất bại, xem file này để biết loại lỗi, thông báo đã che bí mật và vị trí lỗi. Output desktop dùng UTF-8 khi chuyển hướng ra file.
+
 ## Chạy dev và Linux/macOS
 
 Trên Windows, nhấp đúp `dev.bat` để mở desktop với DevTools và log debug. Script này giữ nguyên `GEMINI_MOCK` trong `.env`; muốn chạy offline hãy tự đặt `GEMINI_MOCK=1` trước khi mở.
