@@ -212,8 +212,8 @@ def create_app(settings: Settings | None = None, gemini_client: Any = None, cloc
         logger.error("Unhandled request error (%s)", type(exc).__name__)
         return error_response(500, "internal_error", "An internal error occurred.")
 
-    from app.routes import admin, auth, exports, jobs, pages, products, quota
-    for module in (auth, products, jobs, quota, exports, admin, pages):
+    from app.routes import auth, exports, jobs, keys, pages, products, quota
+    for module in (auth, products, jobs, quota, exports, keys, pages):
         app.include_router(module.router)
 
     @app.get("/api/health")

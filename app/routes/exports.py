@@ -9,7 +9,7 @@ from pydantic import Field
 from app.auth import ApiError, require_user
 from app.db import connect
 from app.schemas import StrictModel
-from app.services.export import create_export, preview_export, serialize_export
+from app.services.export import create_export, preview_export, save_local_export, serialize_export
 from app.services.images import safe_data_path
 
 router = APIRouter()
@@ -25,6 +25,7 @@ class ExportFilters(StrictModel):
 class ExportRequest(StrictModel):
     format: Literal["csv", "xlsx", "json"]
     filters: ExportFilters = Field(default_factory=ExportFilters)
+    save_local: bool = False
 
 
 @router.post("/api/exports/preview")
@@ -40,7 +41,10 @@ def get_preview(request: Request, product_ids: list[str] | None = Query(None), i
 
 @router.post("/api/exports", status_code=201)
 def post_export(body: ExportRequest, request: Request, user: dict = Depends(require_user)):
-    return create_export(user=user, filters=body.filters.model_dump(), format=body.format, settings=request.app.state.settings, clock=request.app.state.clock)
+    result = create_export(user=user, filters=body.filters.model_dump(), format=body.format, settings=request.app.state.settings, clock=request.app.state.clock)
+    if body.save_local:
+        result["saved_path"] = str(save_local_export(result, settings=request.app.state.settings))
+    return result
 
 
 @router.get("/api/exports")

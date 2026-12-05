@@ -230,20 +230,21 @@ def test_ingest_counts_persists_and_merges_legacy(settings, tmp_path):
 
 def test_admin_keys_secret_boundary_and_audit(admin_client, app, settings, tmp_path, caplog):
     app.state.env_path = tmp_path / ".env"
-    response = admin_client.post("/api/admin/apikeys/ingest", json={"text": f"{A}\n{B}\n{A}\nshort"})
+    response = admin_client.post("/api/keys/ingest", json={"text": f"{A}\n{B}\n{A}\nshort"})
     assert response.json() == {"added": 2, "duplicates": 1, "invalid": 1, "total": 2}
-    public = admin_client.get("/api/admin/apikey").json()
-    assert public["count"] == 2 and public["keys"][0] == {"id": key_id(A), "last4": A[-4:], "state": "ready", "used_today": 0, "blocked_until": None}
+    public = admin_client.get("/api/keys").json()
+    assert public["count"] == 2 and public["keys"][0] == {"id": key_id(A), "last4": A[-4:], "state": "ready", "used_today": 0, "blocked_until": None, "daily_exhausted": False}
     worker = Worker(settings=settings, clock=app.state.clock, pool=app.state.key_pool)
     worker.pool.client(key_id(A)).push(GeminiError("auth", detail="Invalid token " + A))
-    response = admin_client.post("/api/admin/test-api", json={"idempotency_key": "secret-boundary", "confirm_quota": True})
-    assert response.status_code == 202 and worker.run_once()
-    assert admin_client.post(f"/api/admin/apikeys/{key_id(A)}/reset", json={}).status_code == 200
-    assert admin_client.delete(f"/api/admin/apikeys/{key_id(B)}").json()["count"] == 1
-    assert admin_client.delete("/api/admin/apikeys/key:missing").status_code == 404
-    assert admin_client.post("/api/admin/apikeys/key:missing/reset").status_code == 404
+    from app.services.queue import enqueue_jobs
+    enqueue_jobs(product_ids=[], user=admin_client.get("/api/auth/me").json()["user"], mode="test_api", idempotency_key="secret-boundary", settings=settings, clock=app.state.clock)
+    assert worker.run_once()
+    assert admin_client.post(f"/api/keys/{key_id(A)}/reset", json={}).status_code == 200
+    assert admin_client.delete(f"/api/keys/{key_id(B)}").json()["count"] == 1
+    assert admin_client.delete("/api/keys/key:missing").status_code == 404
+    assert admin_client.post("/api/keys/key:missing/reset").status_code == 404
     texts = [caplog.text]
-    for endpoint in ("/api/admin/apikey", "/api/quota", "/api/admin/audit", "/api/admin/overview", "/api/jobs"):
+    for endpoint in ("/api/keys", "/api/quota", "/api/jobs"):
         texts.append(admin_client.get(endpoint).text)
     with closing(connect(settings)) as conn:
         texts.append("\n".join(conn.iterdump()))  # Every table, not just audit/runtime.
@@ -343,25 +344,26 @@ def test_hot_add_releases_daily_waiting_without_midnight(engine, tmp_path):
 
 def test_reset_respects_manual_pause(admin_client, app, settings, tmp_path):
     app.state.env_path = tmp_path / ".env"
-    admin_client.put("/api/admin/apikey", json={"keys": [A]})
+    admin_client.put("/api/keys", json={"keys": [A]})
     with tx_immediate(settings=settings) as conn:
         from app.services.rate_limiter import set_runtime
         set_runtime(conn, "key_state", {key_id(A): {"disabled": True, "reason": "auth"}})
         set_runtime(conn, "queue_paused", True)
         set_runtime(conn, "queue_pause_reason", "keys_auth")
-    admin_client.post("/api/admin/queue/pause", json={})
-    assert admin_client.post(f"/api/admin/apikeys/{key_id(A)}/reset", json={}).status_code == 200
+    with tx_immediate(settings=settings) as conn:
+        set_runtime(conn, "queue_pause_reason", "manual")
+    assert admin_client.post(f"/api/keys/{key_id(A)}/reset", json={}).status_code == 200
     assert admin_client.get("/api/quota").json()["queue_paused"]
 
 
 def test_ingest_failure_preserves_pool_and_both_env_keys(settings, tmp_path, monkeypatch):
-    from app.routes import admin
+    from app.services import env_file
     settings.GEMINI_API_KEY = SecretStr(A)
     pool = KeyPool(settings)
     pool.env_path = tmp_path / ".env"
     original = "GEMINI_API_KEYS=\nGEMINI_API_KEY='" + A + "'\nOTHER=keep\n"
     pool.env_path.write_text(original, encoding="utf-8")
-    monkeypatch.setattr(admin.os, "replace", lambda *_: (_ for _ in ()).throw(OSError("write failed")))
+    monkeypatch.setattr(env_file.os, "replace", lambda *_: (_ for _ in ()).throw(OSError("write failed")))
     with pytest.raises(OSError):
         pool.ingest_text(B)
     assert pool.ids() == [key_id(A)] and settings.api_keys() == [A]

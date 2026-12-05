@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.paths import resource_path, user_dir
-from app.routes.admin import restrict_key_file
+from app.services.env_file import restrict_key_file
 from app.startup_logging import safe_print
 
 

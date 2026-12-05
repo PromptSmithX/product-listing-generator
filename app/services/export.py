@@ -1,8 +1,10 @@
 """Approved-current listing selection and safe portable exports."""
 import csv
 import json
+import shutil
 from contextlib import closing
 from io import BytesIO, StringIO
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -13,10 +15,27 @@ from app.clock import Clock
 from app.config import Settings
 from app.db import connect, tx_immediate
 from app.models import utcnow
+from app.paths import user_dir
 from app.services.images import safe_data_path
 
 ExportFormat = Literal["csv", "xlsx", "json"]
 COLUMNS = ["sku", "image_filename", "title", "description", "tags", "marketplace", "language", "status", "created_by", "updated_at", "warnings"]
+
+
+def save_local_export(result: dict[str, Any], *, settings: Settings) -> Path:
+    """Desktop download fallback: copy a server-created file beside the app."""
+    filename = result["filename"]
+    if filename != f'{result["id"]}.{result["format"]}':
+        raise ApiError(404, "export_not_found", "Không tìm thấy file Excel.")
+    source = safe_data_path("exports/" + filename, settings=settings)
+    destination = user_dir() / "exports" / filename
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if source.resolve() != destination.resolve():
+            shutil.copyfile(source, destination)
+    except OSError:
+        raise ApiError(500, "export_save_failed", "Không lưu được file. Kiểm tra quyền ghi thư mục ứng dụng rồi thử lại.") from None
+    return destination.resolve()
 
 
 class ExportRow(dict):

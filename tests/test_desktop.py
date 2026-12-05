@@ -32,8 +32,9 @@ def test_desktop_real_server_start_close_and_release(settings, dev):
             assert client.get('/').status_code == 200
             me = client.get('/api/auth/me').json()
             assert me['user']['username'] == 'local'
-            assert client.post('/api/admin/queue/pause', json={}).status_code == 403
-            assert client.post('/api/admin/queue/pause', json={}, headers={'X-CSRF-Token': me['csrf_token']}).status_code == 200
+            assert client.post('/api/keys/missing/reset', json={}).status_code == 403
+            assert client.post('/api/keys/missing/reset', json={}, headers={'X-CSRF-Token': me['csrf_token']}).status_code == 404
+            assert 'data-desktop="true"' in client.get('/').text
             assert not client.cookies
         closed.callback()
 

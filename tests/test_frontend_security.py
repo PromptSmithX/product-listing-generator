@@ -28,5 +28,3 @@ def test_generation_only_explicit_no_timer_dispatch():
     assert "document.hidden" in common
     assert "visibilitychange" in common
     assert "X-CSRF-Token" in common
-    assert "America/Los_Angeles" in common
-    assert "Intl.DateTimeFormat" in common

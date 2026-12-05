@@ -26,19 +26,22 @@ window.addEventListener('drop', (event) => {
   if (!keys.length) return;
   event.preventDefault();
   $('drop-zone')?.classList.toggle('dragging', false);
+  $('key-drop-zone')?.classList.toggle('dragging', false);
   // A mixed drop continues to the image zone, which filters out .txt files.
   if (keys.length === files.length) event.stopImmediatePropagation();
-  run(async () => {
-    const counts = { added: 0, duplicates: 0, invalid: 0 };
-    for (const file of keys) {
-      if (file.size > 1000000) throw new Error('File API key vượt giới hạn 1 MB.');
-      const result = await api('/api/admin/apikeys/ingest', { method: 'POST', body: { text: await file.text() } });
-      for (const name of Object.keys(counts)) counts[name] += result[name];
-    }
-    await refreshKeys();
-    window.dispatchEvent(new Event('keys-changed'));
-    tell(`Đã thêm ${counts.added} key, bỏ qua ${counts.duplicates} key trùng, ${counts.invalid} dòng không hợp lệ`);
-  });
+  run(() => ingestKeyFiles(keys));
 }, true);
 window.addEventListener('blur', () => { dragDepth = 0; overlay.hidden = true; });
 run(refreshKeys);
+
+export async function ingestKeyFiles(files) {
+  const counts = { added: 0, duplicates: 0, invalid: 0 };
+  for (const file of Array.from(files).filter(isKeyFile)) {
+    if (file.size > 1000000) throw new Error('File API key vượt giới hạn 1 MB.');
+    const result = await api('/api/keys/ingest', { method: 'POST', body: { text: await file.text() } });
+    for (const name of Object.keys(counts)) counts[name] += result[name];
+  }
+  await refreshKeys();
+  window.dispatchEvent(new Event('keys-changed'));
+  tell(`Đã thêm ${counts.added} key, bỏ qua ${counts.duplicates} key trùng, ${counts.invalid} dòng không hợp lệ`);
+}
