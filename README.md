@@ -20,7 +20,7 @@ Python **3.12 trở lên** (launcher tìm 3.14 → 3.13 → 3.12), Windows hoặ
 
 1. Cài Python từ python.org, bao gồm Windows Python launcher (`py`). Giải nén/clone dự án vào thư mục riêng.
 2. Nhấp đúp `start.bat` hoặc chạy từ bất kỳ thư mục hiện tại nào. Script tạo `.venv`, cài dependencies, chép `.env.example` sang `.env` và tiếp tục thiết lập ngay lần đầu. Những lần sau chỉ cài dependencies khi SHA-256 của `requirements.txt` khác dấu lưu trong `.venv/.requirements.sha256`.
-3. Khi chưa có key và đang chạy thật, cửa sổ hỏi: `Dán GEMINI_API_KEY rồi Enter (gõ M để chạy chế độ MOCK thử nghiệm):`. Key không hiện khi nhập và được lưu vào `.env` bằng thay thế file nguyên tử với quyền truy cập hạn chế; gõ `M` lưu `GEMINI_MOCK=1`. Có thể tự sửa `.env` trước khi chạy; xác nhận quota của project và giữ `APP_HOST=127.0.0.1` khi chỉ dùng trên máy. Chạy không tương tác cần cấu hình key hoặc mock sẵn trong `.env`.
+3. Khi chưa có key và đang chạy thật, cửa sổ hỏi: `Dán GEMINI_API_KEY rồi Enter (gõ M để chạy chế độ MOCK thử nghiệm):`. Key không hiện khi nhập và được lưu vào `.env` bằng thay thế file nguyên tử với quyền truy cập hạn chế; gõ `M` lưu `GEMINI_MOCK=1`. Có thể Enter để thêm key sau trong **Quản trị → API key**; chế độ không tương tác cũng khởi động được khi chưa có key, hàng đợi chờ đến khi thêm key. Có thể tự sửa `.env` trước khi chạy; xác nhận quota thực tế và giữ `APP_HOST=127.0.0.1` khi chỉ dùng trên máy.
 4. Script tự tạo `APP_SECRET_KEY` nếu trống, chạy `python -m app.cli migrate`, sao lưu DB trước migration đang chờ trên DB có dữ liệu. Nếu chưa có admin hoạt động, script hướng dẫn và chạy tương tác `python -m app.cli create-admin`.
 5. Nhập username và mật khẩu hai lần (ít nhất 10 ký tự, không hiện khi nhập). Server chạy **1 process, không reload**, trình duyệt tự mở tại `http://127.0.0.1:8765`. Dùng Ctrl+C để dừng và chờ worker kết thúc.
 
@@ -53,18 +53,19 @@ Mọi khóa cấu hình trong [.env.example](.env.example); biến môi trườn
 
 | Khóa | Mặc định | Ý nghĩa |
 | --- | --- | --- |
-| GEMINI_API_KEY | trống | Chỉ dùng trên server; bắt buộc khi gọi Gemini thật |
+| GEMINI_API_KEYS | trống | Danh sách trên server, ví dụ `GEMINI_API_KEYS=key1,key2,key3`; nhận dấu phẩy hoặc xuống dòng |
+| GEMINI_API_KEY | trống | Tương thích cấu hình cũ; gộp vào cuối danh sách, loại trùng |
 | GEMINI_MODEL | gemini-3.1-flash-lite | Model cố định |
-| GEMINI_PROJECT_LABEL | internal-free-project | Nhãn project cho đếm quota; giữ ổn định khi đổi key cùng project |
+| GEMINI_PROJECT_LABEL | internal-free-project | Nhãn cho lượt gọi trước T8; lượt mới lưu mã băm của key |
 | APP_HOST / APP_PORT | 127.0.0.1 / 8765 | Địa chỉ và cổng bind |
 | APP_SECRET_KEY | trống trong mẫu | Bắt buộc; launcher tạo ngẫu nhiên khi trống |
-| PROVIDER_RPM / PROVIDER_RPD | 15 / 500 | Giới hạn project do người vận hành xác nhận |
-| APP_RPM / APP_RPD | 12 / 480 | Trần ứng dụng; không vượt provider |
-| GEMINI_TPM_LIMIT | trống | TPM tùy chọn; để trống khi chưa biết |
+| PROVIDER_RPM / PROVIDER_RPD | 15 / 500 | Giới hạn **mỗi key** do người vận hành xác nhận |
+| APP_RPM / APP_RPD | 12 / 480 | Trần ứng dụng **mỗi key**; không vượt provider |
+| GEMINI_TPM_LIMIT | trống | TPM **mỗi key**, tùy chọn; để trống khi chưa biết |
 | QUOTA_TIMEZONE | America/Los_Angeles | Cố định Pacific, có DST |
 | WORKER_CONCURRENCY | 1 | Chỉ một worker |
-| MIN_REQUEST_INTERVAL_SECONDS | 5 | Khoảng cách tối thiểu giữa hai lượt dispatch |
-| MAX_ATTEMPTS | 3 | Tổng số attempt tối đa/job (không phải số retry thêm) |
+| MIN_REQUEST_INTERVAL_SECONDS | 5 | Khoảng cách tối thiểu giữa hai lượt dùng **cùng key** |
+| MAX_ATTEMPTS | 3 | Ngân sách thử/job; lỗi quota hoặc xác thực riêng key được hoàn lại ngân sách này |
 | REQUEST_TIMEOUT_SECONDS | 90 | Timeout request; timeout vẫn giữ reservation |
 | IMAGE_MAX_SIDE | 1600 | Thu nhỏ cạnh dài nhất |
 | IMAGE_MAX_BYTES | 10485760 | Tối đa 10 MiB/file nguồn |
@@ -94,15 +95,17 @@ Cache chỉ dùng kết quả **đã duyệt, hiện tại, không stale/lỗi**
 
 ## Quota, lỗi và khởi động lại
 
-Limiter chung theo project/model, ghi `api_attempts` **trước** mỗi request, kể cả Test API/retry/timeout. Không hoàn quota khi hủy hoặc không rõ kết quả. SDK retry đã tắt; app retry có backoff cho lỗi tạm thời, tối đa 3 tổng attempt. Dừng job đang chạy chỉ bỏ kết quả sau khi request trả về. Lỗi key/model tạm dừng queue; rate-limit có Retry-After/backoff toàn project, circuit breaker khi lỗi lặp lại. Admin có thể pause/resume/reset circuit; các thao tác này không xóa quota.
+Limiter đếm riêng theo mã key/model, ghi `api_attempts` **trước** mỗi request, kể cả Test API/retry/timeout. Không hoàn quota khi hủy hoặc không rõ kết quả. SDK retry đã tắt; app retry có backoff cho lỗi tạm thời, tối đa 3 lượt thuộc ngân sách thử. Lỗi 429/quota/xác thực riêng key vẫn tính quota và giữ bản ghi attempt, nhưng giảm lại `jobs.attempts` một lượt để không tiêu ngân sách của job. Các key được dùng luân phiên; key 429 chờ Retry-After/backoff, key hết quota ngày chờ reset, key lỗi xác thực bị vô hiệu hóa. Nếu có key khác sẵn sàng, job thử lại sau khoảng 1 giây, kể cả Test API. Queue chỉ tự tạm dừng vì xác thực khi mọi key đều bị vô hiệu hóa; lỗi model vẫn tạm dừng toàn bộ. Admin có thể pause/resume/reset circuit; các thao tác này không xóa quota.
 
-RPM là cửa sổ trượt 60 giây cộng khoảng cách tối thiểu 5 giây; worker xử lý tuần tự, luân phiên người dùng. RPD reset vào **00:00 America/Los_Angeles**, đổi theo DST (thường 14:00/15:00 giờ Việt Nam). UI hiển thị thời điểm reset. Hết ngày/cap chuyển waiting_quota; auto-resume có thể tắt. Giới hạn mỗi người chỉ bổ sung, không thay quota chung. Admin tăng external-used adjustment để tính lượt gọi ngoài ứng dụng; chỉ tăng theo ngày, không giảm.
+RPM là cửa sổ trượt 60 giây cộng khoảng cách tối thiểu 5 giây **mỗi key**; worker xử lý tuần tự, luân phiên người dùng. RPD reset vào **00:00 America/Los_Angeles**, đổi theo DST (thường 14:00/15:00 giờ Việt Nam). UI hiển thị thời điểm reset, tổng lượt đã dùng và giới hạn cộng từ các key sẵn sàng. Khi mọi key còn hoạt động đều hết RPD, hoặc người dùng hết cap, job chuyển waiting_quota; auto-resume có thể tắt. Cap mỗi người vẫn cộng tất cả key. External-used adjustment vẫn là một số chung theo ngày, tính vào key đầu tiên; admin chỉ tăng, không giảm. Lượt gọi cũ dùng GEMINI_PROJECT_LABEL cũng được tính vào key đầu tiên để giữ lịch sử quota.
 
-Restart giữ nguyên reservations và quota; job đang running thành **interrupted**, không tự gửi lại vì không biết Google đã xử lý chưa. Retry interrupted phải bấm và xác nhận rõ ràng. Chỉ chạy một instance với một DATA_DIR; `worker.lock` ngăn worker thứ hai. Không dùng `--reload` hoặc nhiều Uvicorn workers. Quota UI là **ước tính cục bộ**, không phải số còn lại chính thức của Google; nhiều máy/ứng dụng cùng project không có distributed limiter. Đổi key cùng project không reset quota. Muốn tránh phí cần tự xác nhận Free Tier/billing của project.
+Restart giữ nguyên reservations và trạng thái key; job đang running thành **interrupted**, không tự gửi lại vì không biết Google đã xử lý chưa. Retry interrupted phải bấm và xác nhận rõ ràng. Chỉ chạy một instance với một DATA_DIR; `worker.lock` ngăn worker thứ hai. Không dùng `--reload` hoặc nhiều Uvicorn workers. Quota UI là **ước tính cục bộ**, không phải số còn lại chính thức của Google; người vận hành cần xác nhận các key có quota độc lập và điều chỉnh giới hạn phù hợp trong AI Studio. Muốn tránh phí cần tự xác nhận Free Tier/billing của project.
+
+Mỗi job còn có trần retry tự động theo tổng bản ghi `api_attempts`: `MAX_ATTEMPTS × max(1, số key hiện tại)`, kể cả chuyển nhanh sang key khác. Nếu lỗi quota không rõ loại (`rate_unknown`) liên tiếp đạt `3 × số key chưa bị vô hiệu hóa` và mọi key đó đều đã gặp lỗi này trong chuỗi hiện tại, circuit breaker sẽ mở. Key đang chờ tạm vẫn tính vào ngưỡng; lỗi khác hoặc một lần thành công sẽ xóa chuỗi lỗi.
 
 ## Admin, API key và prompt/preset
 
-Admin quản lý staff, xem tất cả sản phẩm/jobs/quota/audit/export qua màn quản trị. Staff chỉ truy cập tài nguyên của mình; ID của người khác trả 404. Session cookie HttpOnly, SameSite=Lax, hết hạn 12 giờ; thao tác ghi có CSRF. Không lưu key trong browser/localStorage, DB hoặc exports. Admin chỉ thấy trạng thái và bốn ký tự cuối của key. **Pause queue, chờ request đang chạy kết thúc** rồi đổi key; server ghi `.env` atomically, hạn chế quyền file và thay client của worker ngay. Không dán key vào prompt hoặc facts.
+Admin quản lý staff, xem tất cả sản phẩm/jobs/quota/audit/export qua màn quản trị. Staff chỉ truy cập tài nguyên của mình; ID của người khác trả 404. Session cookie HttpOnly, SameSite=Lax, hết hạn 12 giờ; thao tác ghi có CSRF. Không lưu key trong browser/localStorage, DB hoặc exports. Trong **Quản trị → API key**, dán nhiều key, mỗi dòng một key (hoặc phân cách dấu phẩy); bỏ qua dòng trống và chú thích `#`, loại trùng, từ chối token dưới 20 ký tự hoặc có khoảng trắng bên trong. Danh sách chỉ hiện bốn ký tự cuối, trạng thái và lượt dùng hôm nay; có nút xóa/đặt lại trạng thái từng key. Thêm/xóa key an toàn khi queue đang chạy; request đang gọi giữ client cũ đến khi hoàn tất. Server ghi `GEMINI_API_KEYS` và xóa giá trị legacy `GEMINI_API_KEY` trong một lần thay file `.env` nguyên tử, hạn chế quyền file; audit chỉ lưu mã key. Nạp lại hoặc dán lại key bị vô hiệu hóa sẽ bật lại key đó; đặt lại trạng thái xóa cả chặn tạm thời, không xóa quota đã dùng. Không dán key vào prompt hoặc facts.
 
 Prompt mặc định lấy từ `prompts/default.md`, bản nội dung **title v2** có guardrails chung tại `prompts/base_guardrails.md`. Version DB ban đầu là `general-en-v1` / profile v1 (v1 là số version lưu trữ, khác tên nội dung title v2). Default profile nội bộ dùng title 115–140 ký tự, 13 tags, tối đa 30 ký tự/tag; **chưa xác minh quy tắc của sàn cụ thể**.
 
@@ -150,7 +153,7 @@ Live smoke **tùy chọn**, chưa chạy trong delivery: đặt `RUN_LIVE_GEMINI
 | 413 / 422 ảnh | UI chọn ≤MAX_FILES_PER_UPLOAD ảnh/lô và tự chia request ≤20 (hoặc giới hạn lô thấp hơn); giảm kích thước, dùng PNG/JPEG/WEBP tĩnh; upload lại nếu đã purge |
 | Queue không chạy | Kiểm tra pause/circuit/backoff/quota, key/model, worker_running, instance khác giữ worker.lock; không xóa lock file khi server đang chạy |
 | Interrupted sau restart | Kiểm tra có kết quả mới chưa, chỉ retry khi chấp nhận khả năng tốn thêm quota |
-| 429/remaining khác AI Studio | Chờ reset/backoff, kiểm tra quota project thật, cập nhật external-used adjustment; không đổi key để né limiter |
+| 429/remaining khác AI Studio | Kiểm tra trạng thái từng key, chờ reset/backoff và đối chiếu quota thực tế; cập nhật external-used adjustment |
 | Export rỗng / download 404 | Duyệt bản hiện tại không stale/lỗi; file quá retention thì export lại |
 | Backup bị từ chối | Dừng server hoàn toàn, dùng thư mục đích mới, không đặt trong images/exports; kiểm tra mode và checksum khi restore |
 

@@ -18,14 +18,18 @@ All Python paths above are relative to `app/`. Workers may append uniquely named
 schemas to `schemas.py`; preserve existing definitions. A schema change needs a
 new numbered migration, never editing an applied migration. T2 may import T3
 services by the signatures below; T4 consumes only the public HTTP shapes below.
-Every route obtains `settings`, `clock` and optional injected `gemini_client` from
-`request.app.state`, not a new Settings instance or its own real client.
+Every route obtains `settings`, `clock` and shared `key_pool` from
+`request.app.state`, not a new Settings instance or its own real client. An optional
+injected `gemini_client` is wrapped in a one-id pool for backward-compatible tests.
 
 ## Configuration, time, DB and authentication
 
 Settings fields use the **uppercase names** in spec §3, plus `GEMINI_MOCK` and
-`DATA_DIR`. `GEMINI_API_KEY` and `APP_SECRET_KEY` are SecretStr, excluded from
-serialization. Use `.get_secret_value()` only at the server-side point of use.
+`DATA_DIR`. `GEMINI_API_KEYS`, legacy `GEMINI_API_KEY` and `APP_SECRET_KEY` are
+SecretStr, excluded from serialization; API key fields are also excluded from repr.
+`Settings.api_keys()` splits commas/newlines, strips, drops blanks, deduplicates in
+order and appends the legacy key if distinct. All RPM/RPD/interval/TPM settings
+now apply per key; per-user daily cap remains global. Use `.get_secret_value()` only at the server-side point of use.
 `settings.db_path` selects `DATA_DIR/app.sqlite3` or `DATA_DIR/mock.sqlite3`.
 Empty `GEMINI_TPM_LIMIT` means None. The model and Pacific timezone are fixed;
 concurrency is 1 and maximum total attempts is 3. Quota cannot exceed provider.
@@ -86,7 +90,7 @@ so validation/restore does not create WAL/SHM files in an integrity-checked bund
 Windows staged copies support extended paths beyond MAX_PATH. Existing backup
 destinations and destinations inside images/exports are rejected. .env stays separate.
 
-`create_app(settings=None, gemini_client=None, clock=None, start_worker=True)`
+`create_app(settings=None, gemini_client=None, clock=None, start_worker=True, pool=None)`
 defers normal settings validation to lifespan (import/factory construction needs
 no .env), migrates before serving, then calls `services.queue.start_worker` only
 while holding `DATA_DIR/worker.lock`. Lock contention logs and refuses the second
@@ -205,7 +209,14 @@ Google and increments jobs.attempts in the same transaction as claiming it.
 user_id and mode are nonnull even for Test API. result_code is null while in
 flight, then `success|error|discarded|interrupted`; error_code uses GeminiError.kind
 or a sanitized local code. quota_date counts reservations forever, even unknown
-outcomes. Null finished_at never means free quota. Adjustments are nonnegative
+outcomes. On rate_rpm/rate_rpd/rate_unknown/auth failures, jobs.attempts is
+decremented in error finalization, refunding only the job retry budget; the
+api_attempts row and user/key quota remain charged. Automatic retries also stop
+once the job's total api_attempts reaches MAX_ATTEMPTS * max(1, current key count),
+including the fast fallback to another key. Other failures still obey the content
+MAX_ATTEMPTS budget. New api_attempts.project_label values are opaque key ids; no schema
+migration is needed. Legacy project-label rows count toward the first active key.
+Null finished_at never means free quota. Adjustments are nonnegative
 integers keyed by Pacific date in app_settings.external_used_adjustment, can only
 increase, and are added to tool reservations for allowance. No separate quota
 counter table is needed. Existing rows survive restarts and image retention.
@@ -242,7 +253,7 @@ class GeminiClient(Protocol):
                  images: list[tuple[bytes, str]], refresh: bool) -> GeminiResult: ...
 
 class RealGeminiClient:
-    def __init__(self, settings: Settings) -> None: ...
+    def __init__(self, settings: Settings, api_key: str | None = None) -> None: ...
     def generate(self, *, system_prompt: str, task_data: dict[str, Any],
                  images: list[tuple[bytes, str]], refresh: bool) -> GeminiResult: ...
 
@@ -267,15 +278,49 @@ class Reservation:
     attempt_id: str | None = None
     reason: str | None = None
     retry_at: str | None = None
+    key_id: str | None = None
 
 def next_reset(now: datetime, timezone_name: str = "America/Los_Angeles") -> datetime: ...
 class RateLimiter:
-    def __init__(self, *, settings: Settings, clock: Clock) -> None: ...
+    def __init__(self, *, settings: Settings, clock: Clock, pool: KeyPool | None = None) -> None: ...
     def reserve(self, *, job_id: str, user_id: str, mode: JobMode | str,
-                estimated_input_tokens: int = 0) -> Reservation: ...
-    def snapshot(self, *, user_id: str | None = None) -> dict[str, Any]: ...
-# Denial reason paused/circuit/backoff/rpm/rpd/user_cap/tpm, retry_at UTC or None.
-# Respect Retry-After project-wide; no waiting inside a transaction/HTTP handler.
+                key_ids: list[str] | None = None, estimated_input_tokens: int = 0) -> Reservation: ...
+    def snapshot(self, *, user_id: str | None = None, key_ids=None, last4=None) -> dict[str, Any]: ...
+# Denial reason paused/circuit/backoff/rpm/rpd/user_cap/tpm/no_keys, retry_at UTC or None.
+# reserve defaults key_ids to pool/config for old callers. Worker passes pool.ids().
+# Round robin starts after persisted app_settings.last_key_index. Runtime key_state
+# maps key_id -> {disabled, reason, blocked_until}; disabled/blocked keys are skipped.
+# All enabled keys out of daily quota => rpd; other shortages => earliest per-key
+# availability deadline. No keys/all disabled => no_keys; worker leaves job queued.
+# Global queue_paused/circuit/backoff and per-user cap still precede dispatch.
+# last4 is a callable supplied by the pool, never read from DB.
+
+# services/key_pool.py
+# key_id(raw) = "key:" + sha256(raw).hexdigest()[:12]
+class KeyPool:
+    def __init__(self, settings: Settings, client_factory=None): ...
+    def ids(self) -> list[str]: ...
+    def client(self, key_id: str) -> GeminiClient: ...
+    def last4(self, key_id: str) -> str | None: ...
+    def reload(self, keys: list[str]) -> None: ...
+    def ingest_text(self, text: str) -> dict[str, int]: ...
+    def replace(self, keys: list[str]) -> None: ...
+    def remove(self, key_id: str) -> None: ...
+    def reset(self, key_id: str) -> None: ...
+# client_factory(raw_key) is optional; defaults to one RealGeminiClient per key,
+# or one FakeGeminiClient per id in mock mode. Mock with zero configured keys
+# exposes key:mock with last4=null. Single injected clients are wrapped in a pool.
+# RLock protects membership; selection pins reservation+client lookup only, so
+# hot swap does not wait for network IO. In-flight calls retain their old client.
+# reload changes memory only; replace/remove/ingest atomically persist the list
+# and clear legacy GEMINI_API_KEY together via atomic_env_setting/additional.
+# The existing restrictive temporary-file permissions apply before writing bytes.
+# Ingest accepts commas/newlines, removes # comments/blanks, rejects tokens <20
+# characters or containing whitespace/NUL. Counts added/duplicates/invalid/total.
+# Reload/replacement re-enable submitted disabled ids; blocked deadlines survive.
+# Ingest re-enables only submitted ids; reset clears both blocked and disabled.
+# An auth-induced global pause is cleared when a key becomes enabled again;
+# explicit user/model pauses are preserved. No raw keys in DB, audit or JSON.
 
 # services/queue.py
 def enqueue_jobs(*, product_ids: list[str], user: dict[str, Any], mode: JobMode | str,
@@ -286,22 +331,33 @@ def cancel_job(job_id: str, *, user: dict[str, Any], settings: Settings,
 def retry_job(job_id: str, *, user: dict[str, Any], settings: Settings,
               clock: Clock) -> dict[str, Any]: ...
 class Worker:
-    def __init__(self, *, settings: Settings, gemini_client: GeminiClient,
-                 clock: Clock) -> None: ...
+    def __init__(self, *, settings: Settings, clock: Clock, pool: KeyPool | None = None,
+                 gemini_client: GeminiClient | None = None) -> None: ...
     def run_once(self) -> bool: ...
     def start(self) -> None: ...
     def stop(self) -> None: ...
-def start_worker(*, settings: Settings, gemini_client: GeminiClient | None,
-                 clock: Clock) -> Worker: ...
+def start_worker(*, settings: Settings, clock: Clock, pool: KeyPool | None = None,
+                 gemini_client: GeminiClient | None = None) -> Worker: ...
 # run_once progresses at most one dispatch, allows deterministic fake-clock tests;
 # enqueue_jobs(mode="test_api", product_ids=[]) creates one productless admin job;
 # user role must be admin. Its idempotency_key uses jobs_test_idempotency.
 # Snapshot/job mode stays test_api; build_task_data receives generate_all, a
 # supported content mode. Worker supplies one deterministic generated 8x8 PNG.
 # fair FIFO round robin per user. start_worker chooses fake iff GEMINI_MOCK, unless
-# a client is injected. Retry 5s/15s+jitter within total max 3, honor Retry-After,
-# RPM/RPD distinction, auth/model404 global pause, safety no retry, parse/truncated
-# at most one controlled retry, unknown429 consecutive-error circuit breaker.
+# a client is injected. Retry 5s/15s+jitter within max 3 chargeable attempts.
+# Rate failures block only their key; auth disables only its key. With another
+# usable key, retry_wait for 1s (including test_api), without spending job budget.
+# Otherwise preserve waiting_quota/rate retry behavior; test_api fails once when
+# no fallback key remains. Model404 pauses globally; auth pauses only if all keys
+# are disabled. Automatic retries additionally stop at MAX_ATTEMPTS * current key
+# count total reservations per job (minimum one key), preventing endless key errors.
+# Consecutive rate_unknown errors open the global circuit at
+# CIRCUIT_ERROR_THRESHOLD (3) * enabled key count, only after every enabled key
+# has returned rate_unknown during that streak. Temporarily blocked keys remain
+# in this denominator; disabled keys are excluded. Success or any other error
+# resets consecutive_errors and rate_unknown_keys. Admin circuit reset also
+# restarts the streak because consecutive_errors=0 discards previous coverage.
+# Safety no retry; parse/truncated at most one controlled retry.
 # Once/day retention purge must spare in-flight jobs and current quota audit rows.
 
 # services/cache.py
@@ -545,14 +601,20 @@ confirmation. No HTTP handler sleeps or directly calls provider.
 
 GET `/api/quota` => 200 exactly:
 ```json
-{"model":"gemini-3.1-flash-lite","project_label":"internal-free-project","mock":false,"quota_date":"2026-12-03","timezone":"America/Los_Angeles","provider_rpm":15,"provider_rpd":500,"app_rpm":12,"app_rpd":480,"rpm_used":0,"used_today":0,"external_used_adjustment":0,"remaining_today":480,"tpm_limit":null,"estimated_tokens_last_minute":0,"queue_size":0,"running":0,"queue_paused":false,"circuit_open":false,"backoff_until":null,"next_reset_at":"2026-12-04T08:00:00.000000+00:00","next_reset_pacific":"2026-12-04T00:00:00-08:00","per_user_daily_cap":null,"user_used_today":0,"worker_running":true,"estimate_only":true}
+{"keys":[{"id":"key:0123456789ab","last4":"abcd","used_today":0,"rpm_used":0,"state":"ready","blocked_until":null}],"model":"gemini-3.1-flash-lite","project_label":"internal-free-project","mock":false,"quota_date":"2026-12-03","timezone":"America/Los_Angeles","provider_rpm":15,"provider_rpd":500,"app_rpm":12,"app_rpd":480,"rpm_used":0,"used_today":0,"external_used_adjustment":0,"remaining_today":480,"tpm_limit":null,"estimated_tokens_last_minute":0,"queue_size":0,"running":0,"queue_paused":false,"circuit_open":false,"backoff_until":null,"next_reset_at":"2026-12-04T08:00:00.000000+00:00","next_reset_pacific":"2026-12-04T00:00:00-08:00","per_user_daily_cap":null,"user_used_today":0,"worker_running":true,"estimate_only":true}
 ```
-Global tool attempts count in used_today, external separately; remaining is
-max(0, app_rpd - used_today - external). queue_size counts queued/retry_wait/
+Current-key attempts sum into used_today, external separately; remaining sums
+max(0, per_key_rpd - key_used - key_external) for ready keys. queue_size counts queued/retry_wait/
 waiting_quota (running separate). Per-user usage is caller's, global totals are
 visible to staff without exposing other users' job contents. mock badge uses
 mock, not guessed key presence. Do not call Google for quota or page polling.
 RateLimiter.snapshot supplies this shape except worker_running, appended by route.
+T8 adds `keys: [{id,last4,used_today,rpm_used,state,blocked_until}]`. Aggregate
+used/rpm/token fields sum current keys; provider/app/TPM limits multiply the per-key
+limit by ready (not disabled or temporarily blocked) key count. Remaining sums
+nonnegative per-ready-key allowance. Global per-user usage includes retired keys.
+Legacy project attempts and the global external adjustment are charged once, to
+the first current key. Disabled/blocked states persist across process restarts.
 
 ## Export (T3)
 
@@ -648,13 +710,21 @@ version referencing that prompt (explicit POST /admin/presets), no silent change
 to the active profile from a preview/save operation. Test the active preset via
 /admin/test-api only after explicit quota confirmation.
 
-GET `/api/admin/apikey` => `{"configured":true,"last_four":"abcd"}` or
-`{"configured":false,"last_four":null}`; fewer than four characters yields null.
-PUT same path with `{"api_key":"new server key"}` => same redacted shape, never
-echo key. Validate nonblank/no CR/LF, atomically update GEMINI_API_KEY in host .env
-(dotenv set semantics + temporary file/replace, preserve other lines), restrictive
-OS access; update app settings/client safely between worker calls or require queue
-paused and no running job (409 worker_busy). No DB key copy/audit key fragment.
+GET `/api/admin/apikey` =>
+`{"keys":[{"id":"key:0123456789ab","last4":"abcd","state":"ready","used_today":0,"blocked_until":null}],"count":1}`.
+State is ready/blocked/disabled; blocked_until is UTC ISO or null. Synthetic mock
+counts as one exposed key. No configured real keys => keys=[], count=0.
+PUT same path with `{"keys":["server-key-at-least-20-chars", "another-server-key-20-chars"]}`
+replaces all keys (empty array clears them), returns the GET shape. No pause or
+running-job precondition. Invalid token => 422 invalid_key; write failure => 500
+key_write_failed. POST `/api/admin/apikeys/ingest` with `{"text":"one key per line"}`
+returns `{"added":1,"duplicates":0,"invalid":0,"total":1}`; total is the number of
+configured keys, excluding the synthetic mock. DELETE `/api/admin/apikeys/{key_id}`
+removes one key and POST `/api/admin/apikeys/{key_id}/reset` clears its state; both
+return the GET shape, unknown id => 404 key_not_found. All require admin+CSRF.
+Mutations are audited as apikey.replace/ingest/delete/reset with key ids only;
+no raw keys or last4 in audit. Writes preserve unrelated dotenv lines and atomically
+set GEMINI_API_KEYS plus an empty GEMINI_API_KEY with restrictive OS access.
 
 GET `/api/admin/audit` pagination + optional `actor_id`, `action` => envelope of:
 ```json
@@ -808,8 +878,8 @@ Product refresh responses serialize job rows through queue.serialize_job, exactl
 like /api/jobs; input snapshots, business/system prompts and raw provider text
 never appear in staff responses. Test API maps its task builder input to the
 supported generate_all content mode and sends one generated tiny PNG through the
-same worker/limiter. API-key rotation swaps the actual Worker.client while paused;
-persisted runtime quota edits affect that worker's limiter immediately.
+same worker/limiter. API-key changes atomically swap the shared app.state.key_pool;
+in-flight requests retain their client. Runtime quota edits affect that limiter immediately.
 
 WORKER_CONCURRENCY accepts dotenv string "1" and still rejects other concurrency
 values. The request security middleware contains unexpected exceptions before
@@ -824,7 +894,8 @@ The shared app.launcher reads dotenv through Settings, never shell-evaluates it.
 Missing .env is copied from .env.example and setup continues. Interactive real-mode
 startup without a key uses getpass to request GEMINI_API_KEY or M for mock, then
 atomically persists the selection with restricted file permissions. Non-interactive
-startup without key/mock still exits with a configuration message. Dependencies
+startup without key/mock continues with a Vietnamese hint; the worker idles until
+keys are added through administration. Empty interactive input likewise continues. Dependencies
 install only when requirements.txt differs from the SHA-256 stamp inside .venv.
 Windows error paths and server exit pause so a double-clicked console stays visible.
 

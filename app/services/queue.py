@@ -18,7 +18,8 @@ from app.db import connect, tx_immediate
 from app.models import ACTIVE_JOB_STATES, JobMode, parse_utc, utcnow
 from app.schemas import Evidence, ProfileConstraints, RefreshMetadata
 from app.services import cache, images, prompts, validation
-from app.services.gemini import FakeGeminiClient, GeminiClient, GeminiError, GeminiResult, RealGeminiClient, classify_error
+from app.services.gemini import GeminiClient, GeminiError, GeminiResult, classify_error
+from app.services.key_pool import KeyPool
 from app.services.rate_limiter import RateLimiter, next_reset, runtime_settings, set_runtime
 
 logger = logging.getLogger(__name__)
@@ -174,9 +175,11 @@ def retry_job(job_id: str, *, user: dict[str, Any], settings: Settings, clock: C
 
 
 class Worker:
-    def __init__(self, *, settings: Settings, gemini_client: GeminiClient, clock: Clock) -> None:
-        self.settings, self.client, self.clock = settings, gemini_client, clock
-        self.limiter = RateLimiter(settings=settings, clock=clock)
+    def __init__(self, *, settings: Settings, clock: Clock, pool: KeyPool | None = None, gemini_client: GeminiClient | None = None) -> None:
+        self.settings, self.clock = settings, clock
+        self.pool = pool if pool is not None else KeyPool.single(settings, gemini_client) if gemini_client is not None else KeyPool(settings)
+        self.client = gemini_client  # Existing callers can script their injected fake.
+        self.limiter = RateLimiter(settings=settings, clock=clock, pool=self.pool)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._dispatch_lock = threading.Lock()
@@ -194,17 +197,17 @@ class Worker:
         conn.execute("UPDATE api_attempts SET result_code='interrupted',error_code='interrupted',finished_at=? WHERE finished_at IS NULL AND job_id IN (SELECT id FROM jobs WHERE " + condition + ")", (timestamp, *parameters))
         return conn.execute("UPDATE jobs SET state='interrupted',error_code='interrupted',error_message='Request outcome is unknown; explicit retry is required.',retry_at=NULL,lease_until=NULL,finished_at=?,updated_at=? WHERE " + condition, (timestamp, timestamp, *parameters)).rowcount
 
-    def _due_promotions(self, conn, runtime: dict[str, Any], timestamp: str) -> list[str]:
+    def _due_promotions(self, conn, runtime: dict[str, Any], timestamp: str, key_ids) -> list[str]:
         due_ids = [row[0] for row in conn.execute("SELECT id FROM jobs WHERE state='retry_wait' AND retry_at<=?", (timestamp,))]
         if runtime.get("auto_resume_after_reset", True):
             for job in conn.execute("SELECT * FROM jobs WHERE state='waiting_quota'"):
                 due = job["retry_at"] is not None and job["retry_at"] <= timestamp
-                # Application allowance increases can release a job before reset.
-                # Provider RPD blocks retain their persisted deadline.
-                if not due and job["error_code"] in {"rpd", "user_cap"}:
-                    usage = self.limiter._usage(conn, job["user_id"])
+                # New keys, key resets or allowance increases can release a job
+                # before reset; each provider-blocked key retains its own deadline.
+                if not due and job["error_code"] in {"rpd", "rate_rpd", "user_cap"}:
+                    usage = self.limiter._usage(conn, job["user_id"], key_ids)
                     cap = runtime.get("per_user_daily_cap")
-                    due = usage["used"] + usage["external"] < usage["rpd"] and (cap is None or usage["user_used"] < int(cap))
+                    due = any(not k["disabled"] and not k["blocked_until"] and k["used"] + k["external"] < usage["per_key_rpd"] for k in usage["keys"]) and (cap is None or usage["user_used"] < int(cap))
                 if due:
                     due_ids.append(job["id"])
         return due_ids
@@ -251,11 +254,12 @@ class Worker:
     def _run_once(self) -> bool:
         self._purge()
         now = utcnow(self.clock)
+        key_ids = self.pool.ids()
         # An idle poll only reads. Recheck due transitions under a write lock
         # because HTTP cancellation/settings changes may race this observation.
         with closing(connect(self.settings)) as conn:
             runtime = runtime_settings(conn)
-            due_ids = self._due_promotions(conn, runtime, now)
+            due_ids = self._due_promotions(conn, runtime, now, key_ids)
             expired = conn.execute("SELECT 1 FROM jobs WHERE state='running' AND lease_until<? LIMIT 1", (now,)).fetchone() is not None
             candidates = list(conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created_at,id"))
             last = runtime.get("last_dispatched_user_id")
@@ -264,7 +268,7 @@ class Worker:
             with tx_immediate(settings=self.settings) as conn:
                 runtime = runtime_settings(conn)
                 interrupted = self._interrupt_running(conn, now, expired_only=True)
-                for job_id in self._due_promotions(conn, runtime, now):
+                for job_id in self._due_promotions(conn, runtime, now, key_ids):
                     promoted += conn.execute("UPDATE jobs SET state='queued',updated_at=? WHERE id=? AND state IN ('retry_wait','waiting_quota')", (now, job_id)).rowcount
                 candidates = list(conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created_at,id"))
                 last = runtime.get("last_dispatched_user_id")
@@ -288,7 +292,9 @@ class Worker:
                 continue
             # UTF-8 bytes are a conservative text estimate; reserve per-image allowance.
             estimate = len(snapshot["prompt"]["system_prompt"].encode("utf-8")) + len(_json(snapshot["task_data"]).encode("utf-8")) + 4096 * len(image_parts)
-            reservation = self.limiter.reserve(job_id=job["id"], user_id=user_id, mode=job["mode"], estimated_input_tokens=estimate)
+            with self.pool.selection():
+                reservation = self.limiter.reserve(job_id=job["id"], user_id=user_id, mode=job["mode"], key_ids=self.pool.ids(), estimated_input_tokens=estimate)
+                client = self.pool.client(reservation.key_id) if reservation.granted else None
             if not reservation.granted:
                 if reservation.reason in {"rpd", "user_cap"}:
                     with tx_immediate(settings=self.settings) as conn:
@@ -296,9 +302,9 @@ class Worker:
                     progressed = True
                 continue
             try:
-                result = self.client.generate(system_prompt=snapshot["prompt"]["system_prompt"], task_data=snapshot["task_data"], images=image_parts, refresh=job["mode"] == "refresh_from_title")
+                result = client.generate(system_prompt=snapshot["prompt"]["system_prompt"], task_data=snapshot["task_data"], images=image_parts, refresh=job["mode"] == "refresh_from_title")
             except Exception as exc:
-                self._error(job["id"], reservation.attempt_id, classify_error(exc))
+                self._error(job["id"], reservation.attempt_id, classify_error(exc), reservation.key_id)
             else:
                 try:
                     self._success(job["id"], reservation.attempt_id, snapshot, result)
@@ -331,6 +337,7 @@ class Worker:
             discarded = bool(job["discard_result"])
             conn.execute("UPDATE api_attempts SET result_code=?,finished_at=?,input_tokens=?,output_tokens=?,latency_ms=? WHERE id=?", ("discarded" if discarded else "success", timestamp, result.input_tokens, result.output_tokens, result.latency_ms, attempt_id))
             set_runtime(conn, "consecutive_errors", 0)
+            set_runtime(conn, "rate_unknown_keys", [])
             set_runtime(conn, "provider_rpd_blocked_date", None)
             stored: dict[str, Any] = {"metadata": metadata.model_dump(), "raw_text": result.raw_text, "revision_id": None, "source": source, "superseded": False}
             state = "succeeded"
@@ -352,7 +359,7 @@ class Worker:
                     state = "needs_review" if review else "succeeded"
             conn.execute("UPDATE jobs SET state=?,result_json=?,error_code=NULL,error_message=NULL,lease_until=NULL,retry_at=NULL,finished_at=?,updated_at=? WHERE id=?", (state, _json(stored), timestamp, timestamp, job_id))
 
-    def _error(self, job_id: str, attempt_id: str, error: GeminiError) -> None:
+    def _error(self, job_id: str, attempt_id: str, error: GeminiError, key_id: str) -> None:
         now = self.clock.now_utc()
         timestamp = utcnow(self.clock)
         messages = {
@@ -366,40 +373,61 @@ class Worker:
         }
         message = messages[error.kind]
         if error.detail:
-            message += f": {error.detail}"
+            message += f": {self.pool.redact(error.detail)}"
         message = message[:400]
         logger.warning("Gemini attempt failed (%s, %s)", type(error).__name__, error.kind)
-        with tx_immediate(settings=self.settings) as conn:
+        with self.pool.selection(), tx_immediate(settings=self.settings) as conn:
             job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             conn.execute("UPDATE api_attempts SET result_code=?,error_code=?,finished_at=? WHERE id=?", ("discarded" if job["discard_result"] else "error", error.kind, timestamp, attempt_id))
             runtime = runtime_settings(conn)
             state, retry_at = "failed", None
             delay = max(error.retry_after_seconds or 0, (5 if job["attempts"] == 1 else 15) + random.uniform(0, 1))
             deadline = now + timedelta(seconds=delay)
-            global_rate = error.kind in {"rate_rpm", "rate_rpd", "rate_unknown"}
-            if error.kind == "rate_rpd":
-                deadline = max(deadline, next_reset(now, self.settings.QUOTA_TIMEZONE))
-                previous = runtime.get("provider_rpd_blocked_date")
-                date = now.astimezone(ZoneInfo(self.settings.QUOTA_TIMEZONE)).date().isoformat()
-                if previous and previous != date:
-                    set_runtime(conn, "queue_paused", True)
-                set_runtime(conn, "provider_rpd_blocked_date", date)
-            if global_rate:
-                existing = runtime.get("backoff_until")
-                if existing:
-                    deadline = max(deadline, parse_utc(existing))
-                set_runtime(conn, "backoff_until", deadline.isoformat(timespec="microseconds"))
+            key_error = error.kind in {"rate_rpm", "rate_rpd", "rate_unknown", "auth"}
+            states = runtime.get("key_state", {})
+            if key_error:
+                if error.kind == "auth":
+                    states[key_id] = {"disabled": True, "reason": "auth"}
+                else:
+                    if error.kind == "rate_rpd":
+                        deadline = next_reset(now, self.settings.QUOTA_TIMEZONE)
+                    states[key_id] = {"blocked_until": deadline.isoformat(timespec="microseconds"), "reason": error.kind}
+                set_runtime(conn, "key_state", states)
+                # Keep every quota reservation; refund only the job retry budget.
+                conn.execute("UPDATE jobs SET attempts=max(0,attempts-1) WHERE id=?", (job_id,))
+            ids = self.pool.ids()
+            other_usable = any(ident != key_id and not states.get(ident, {}).get("disabled") and
+                               (not states.get(ident, {}).get("blocked_until") or parse_utc(states[ident]["blocked_until"]) <= now) for ident in ids)
+            if error.kind == "auth" and ids and all(states.get(ident, {}).get("disabled") for ident in ids) and not runtime.get("queue_paused"):
+                set_runtime(conn, "queue_paused", True)
+                set_runtime(conn, "queue_pause_reason", "keys_auth")
+            if error.kind == "model_not_found":
+                set_runtime(conn, "queue_paused", True)
+                set_runtime(conn, "queue_pause_reason", "model_not_found")
+            enabled_ids = {ident for ident in ids if not states.get(ident, {}).get("disabled")}
             if error.kind == "rate_unknown":
-                count = int(runtime.get("consecutive_errors", 0)) + 1
+                previous_count = int(runtime.get("consecutive_errors", 0))
+                failed_keys = set(runtime.get("rate_unknown_keys", [])) if previous_count else set()
+                failed_keys = (failed_keys | {key_id}) & enabled_ids
+                count = previous_count + 1
                 set_runtime(conn, "consecutive_errors", count)
-                if count >= CIRCUIT_ERROR_THRESHOLD:
+                set_runtime(conn, "rate_unknown_keys", sorted(failed_keys))
+                # Temporary blocks must still count: blocking the current key
+                # must not reduce this threshold to one key or trip the circuit
+                # while another enabled key has not failed in this streak.
+                if enabled_ids and failed_keys >= enabled_ids and count >= CIRCUIT_ERROR_THRESHOLD * len(enabled_ids):
                     set_runtime(conn, "circuit_open", True)
             else:
                 set_runtime(conn, "consecutive_errors", 0)
-            if error.kind in {"auth", "model_not_found"}:
-                set_runtime(conn, "queue_paused", True)
-            can_retry = job["attempts"] < self.settings.MAX_ATTEMPTS and job["mode"] != "test_api"
-            if error.kind == "rate_rpd" and can_retry:
+                set_runtime(conn, "rate_unknown_keys", [])
+            total_attempts = conn.execute("SELECT count(*) FROM api_attempts WHERE job_id=?", (job_id,)).fetchone()[0]
+            within_total_budget = total_attempts < self.settings.MAX_ATTEMPTS * max(1, len(ids))
+            can_retry = within_total_budget and (key_error or job["attempts"] < self.settings.MAX_ATTEMPTS) and job["mode"] != "test_api"
+            if key_error and not within_total_budget:
+                message = (message[:320] + " · Đã hết số lượt thử trên các API key.")[:400]
+            if key_error and within_total_budget and other_usable:
+                state, deadline = "retry_wait", now + timedelta(seconds=1)
+            elif error.kind == "rate_rpd" and can_retry:
                 state = "waiting_quota"
             elif error.kind in {"server", "timeout", "rate_rpm", "rate_unknown"} and can_retry:
                 state = "retry_wait"
@@ -450,8 +478,7 @@ class Worker:
             self._thread.join()
 
 
-def start_worker(*, settings: Settings, gemini_client: GeminiClient | None, clock: Clock) -> Worker:
-    client = gemini_client if gemini_client is not None else FakeGeminiClient() if settings.GEMINI_MOCK else RealGeminiClient(settings)
-    worker = Worker(settings=settings, gemini_client=client, clock=clock)
+def start_worker(*, settings: Settings, clock: Clock, pool: KeyPool | None = None, gemini_client: GeminiClient | None = None) -> Worker:
+    worker = Worker(settings=settings, gemini_client=gemini_client, pool=pool, clock=clock)
     worker.start()
     return worker

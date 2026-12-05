@@ -40,7 +40,7 @@ def prepare() -> int:
         print("Đã tạo APP_SECRET_KEY trong .env. Giữ file này riêng tư.")
     settings = Settings()
     address(settings)
-    if not settings.GEMINI_MOCK and not settings.GEMINI_API_KEY.get_secret_value().strip() and sys.stdin.isatty():
+    if not settings.GEMINI_MOCK and not settings.api_keys() and sys.stdin.isatty():
         # getpass must never fall back to an echoed console read.
         import warnings
         with warnings.catch_warnings():
@@ -54,9 +54,8 @@ def prepare() -> int:
             settings = Settings(GEMINI_API_KEY=value)
     if settings.GEMINI_MOCK:
         print("MOCK MODE: Gemini thử nghiệm offline, dùng database mock.sqlite3 riêng.")
-    elif not settings.GEMINI_API_KEY.get_secret_value().strip():
-        print("Chưa có GEMINI_API_KEY. Điền key trong .env hoặc chọn GEMINI_MOCK=1 để thử offline.")
-        return 2
+    elif not settings.api_keys():
+        print("Chưa có API key. Bạn có thể thêm key sau trong Quản trị → API key; hàng đợi sẽ chờ.")
     return 0
 
 

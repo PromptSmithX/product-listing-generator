@@ -139,7 +139,7 @@ class RequestSecurityMiddleware:
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
-def create_app(settings: Settings | None = None, gemini_client: Any = None, clock: Clock | None = None, start_worker: bool = True) -> FastAPI:
+def create_app(settings: Settings | None = None, gemini_client: Any = None, clock: Clock | None = None, start_worker: bool = True, pool=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.settings = settings or get_settings()
@@ -148,6 +148,8 @@ def create_app(settings: Settings | None = None, gemini_client: Any = None, cloc
         app.state.worker = None
         app.state.worker_running = False
         migrate(app.state.settings)
+        from app.services.key_pool import KeyPool
+        app.state.key_pool = pool if pool is not None else KeyPool.single(app.state.settings, gemini_client) if gemini_client is not None else KeyPool(app.state.settings)
         lock = WorkerFileLock(app.state.settings.DATA_DIR / "worker.lock")
         try:
             if start_worker:
@@ -156,7 +158,7 @@ def create_app(settings: Settings | None = None, gemini_client: Any = None, cloc
                 else:
                     from app.services.queue import start_worker as start_queue_worker
                     try:
-                        app.state.worker = start_queue_worker(settings=app.state.settings, gemini_client=gemini_client, clock=app.state.clock)
+                        app.state.worker = start_queue_worker(settings=app.state.settings, gemini_client=gemini_client, pool=app.state.key_pool, clock=app.state.clock)
                         app.state.worker_running = True
                     except NotImplementedError:
                         logger.info("Queue start hook is not implemented yet")

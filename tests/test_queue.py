@@ -166,17 +166,18 @@ def test_error_matrix(engine, kind, state):
     worker = engine.worker(FakeGeminiClient([GeminiError(kind, retry_after_seconds=45)]))
     assert worker.run_once()
     row = engine.row("jobs", job["id"])
-    assert row["state"] == state and row["attempts"] == 1
+    assert row["state"] == state and row["attempts"] == (0 if kind.startswith("rate_") or kind == "auth" else 1)
     assert engine.scalar("SELECT COUNT(*) FROM api_attempts") == 1
     summary = worker.limiter.snapshot()
     assert summary["queue_paused"] == (kind in {"auth", "model_not_found"})
     if state in {"retry_wait", "waiting_quota"}:
         assert (parse_utc(row["retry_at"]) - engine.clock.now_utc()).total_seconds() >= 45
     if kind.startswith("rate_"):
-        assert summary["backoff_until"] == row["retry_at"]
+        assert summary["backoff_until"] is None
+        assert summary["keys"][0]["blocked_until"] == row["retry_at"]
 
 
-@pytest.mark.parametrize("kind,max_calls,final", [("server",3,"failed"),("timeout",3,"failed"),("rate_unknown",3,"failed"),("invalid_json",2,"needs_review"),("truncated",2,"needs_review"),("empty",2,"needs_review")])
+@pytest.mark.parametrize("kind,max_calls,final", [("server",3,"failed"),("timeout",3,"failed"),("invalid_json",2,"needs_review"),("truncated",2,"needs_review"),("empty",2,"needs_review")])
 def test_bounded_retries(engine, kind, max_calls, final):
     job = engine.enqueue(engine.make_product())
     client = FakeGeminiClient([GeminiError(kind) for _ in range(5)])
@@ -186,7 +187,7 @@ def test_bounded_retries(engine, kind, max_calls, final):
         engine.clock.advance(120)
     assert len(client.calls) == max_calls
     assert engine.row("jobs", job["id"])["state"] == final
-    assert worker.limiter.snapshot()["circuit_open"] == (kind == "rate_unknown")
+    assert not worker.limiter.snapshot()["circuit_open"]
 
 
 def test_crash_unknown_outcome_never_resent(engine):

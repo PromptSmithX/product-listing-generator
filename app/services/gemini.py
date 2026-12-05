@@ -161,13 +161,13 @@ class FakeGeminiClient:
 
 
 class RealGeminiClient:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, api_key: str | None = None) -> None:
         from google import genai
         from google.genai import types
 
         self.model = settings.GEMINI_MODEL
         self.client = genai.Client(
-            api_key=settings.GEMINI_API_KEY.get_secret_value(),
+            api_key=api_key if api_key is not None else settings.GEMINI_API_KEY.get_secret_value(),
             http_options=types.HttpOptions(timeout=int(settings.REQUEST_TIMEOUT_SECONDS * 1000),
                                            retry_options=types.HttpRetryOptions(attempts=1)),
         )

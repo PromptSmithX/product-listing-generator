@@ -1,4 +1,5 @@
 """Validated environment configuration; secrets never appear in repr/JSON."""
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -15,7 +16,8 @@ UPLOAD_REQUEST_FILES = 20
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=True)
 
-    GEMINI_API_KEY: SecretStr = Field(default=SecretStr(""), exclude=True)
+    GEMINI_API_KEY: SecretStr = Field(default=SecretStr(""), exclude=True, repr=False)
+    GEMINI_API_KEYS: SecretStr = Field(default=SecretStr(""), exclude=True, repr=False)
     GEMINI_MODEL: Literal["gemini-3.1-flash-lite"] = MODEL
     GEMINI_PROJECT_LABEL: str = "internal-free-project"
     APP_HOST: str = "127.0.0.1"
@@ -69,6 +71,11 @@ class Settings(BaseSettings):
     @property
     def db_path(self) -> Path:
         return self.DATA_DIR / ("mock.sqlite3" if self.GEMINI_MOCK else "app.sqlite3")
+
+    def api_keys(self) -> list[str]:
+        values = re.split(r"[,\r\n]+", self.GEMINI_API_KEYS.get_secret_value())
+        values.append(self.GEMINI_API_KEY.get_secret_value())
+        return list(dict.fromkeys(value.strip() for value in values if value.strip()))
 
     @property
     def cookie_secure(self) -> bool:
