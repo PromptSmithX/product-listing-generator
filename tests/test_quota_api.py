@@ -15,5 +15,5 @@ def test_quota_exact_shape_local_only(engine,staff_client):
     assert engine.scalar('SELECT COUNT(*) FROM api_attempts')==1
 
 
-def test_quota_requires_session(client):
-    assert client.get('/api/quota').status_code==401
+def test_quota_without_session(client):
+    assert client.get('/api/quota').status_code==200

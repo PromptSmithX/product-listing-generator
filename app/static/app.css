@@ -1479,3 +1479,7 @@ tbody tr.reviewing {
   max-height:180px;
   overflow:auto;
 }
+/* Window-wide key import hint does not steal image drop targets. */
+.key-drop-overlay { position: fixed; inset: 14px; z-index: 1000; pointer-events: none; display: grid; place-items: center; border: 3px dashed #4166d5; border-radius: 18px; background: #edf2ffd9; color: #213f98; font-size: 26px; font-weight: 700; }
+.key-drop-overlay[hidden] { display: none; }
+.key-badge.empty { color: #a32222; background: #ffe7e7; border: 1px solid #e8a4a4; }

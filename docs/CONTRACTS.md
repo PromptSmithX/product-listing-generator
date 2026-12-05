@@ -1,6 +1,6 @@
 # Shared implementation contracts
 
-The integrated app implements configuration, DB/migrations, clock, authentication,
+The integrated app implements configuration, DB/migrations, clock, local identity,
 content services, a persistent quota-controlled worker, HTTP/UI and administration.
 This document records the final service and HTTP boundaries. Historical T1/T2/T3/T4
 completion notes below describe the original implementation stages.
@@ -22,7 +22,7 @@ Every route obtains `settings`, `clock` and shared `key_pool` from
 `request.app.state`, not a new Settings instance or its own real client. An optional
 injected `gemini_client` is wrapped in a one-id pool for backward-compatible tests.
 
-## Configuration, time, DB and authentication
+## Configuration, time, DB and local protection
 
 Settings fields use the **uppercase names** in spec §3, plus `GEMINI_MOCK` and
 `DATA_DIR`. `GEMINI_API_KEYS`, legacy `GEMINI_API_KEY` and `APP_SECRET_KEY` are
@@ -33,14 +33,17 @@ now apply per key; per-user daily cap remains global. Use `.get_secret_value()` 
 `settings.db_path` selects `DATA_DIR/app.sqlite3` or `DATA_DIR/mock.sqlite3`.
 Empty `GEMINI_TPM_LIMIT` means None. The model and Pacific timezone are fixed;
 concurrency is 1 and maximum total attempts is 3. Quota cannot exceed provider.
-`Settings.for_tests(**values)` explicitly supplies a test secret; normal Settings
-requires a nonblank secret even in mock mode. There is no environment-based test
-bypass. `get_settings()` is cached; `override_settings(settings_or_none)` clears
-the cache for tests/CLI. App instances retain their explicit settings.
-
-`Settings(_cookie_secure=True, ...)` can force Secure cookies behind a trusted
-HTTPS deployment without adding an environment key; otherwise request HTTPS
-sets Secure. Do not trust arbitrary forwarded-proto headers. Whole request body
+`Settings.for_tests(**values)` skips dotenv explicitly. Normal Settings generates
+APP_SECRET_KEY when missing/blank; it is a legacy setting, not the launch token.
+`get_settings()` is cached; `override_settings(settings_or_none)` clears the cache.
+App instances retain explicit settings. `APP_HOST` must be a loopback address or
+localhost; non-loopback configuration fails startup with a Vietnamese message.
+`paths.resource_path(rel)` uses sys._MEIPASS for frozen resources and the repo root
+in source mode. `paths.user_dir()` uses Path(sys.executable).parent when frozen,
+the repo root otherwise. Settings reads user_dir()/.env and resolves relative
+DATA_DIR there; KeyPool and key-ingest persistence use that same dotenv path.
+Templates/static/migrations/prompts resolve from resource_path (ROOT_DIR alias).
+Whole request body
 cap = IMAGE_MAX_BYTES * settings.upload_request_files + 1 MiB. MAX_FILES_PER_UPLOAD
 defaults to 100 and validates 1..100; it limits a selected batch in the UI, which
 rejects larger image selections before sending any uploads. The separate fixed
@@ -98,25 +101,48 @@ worker. `.state.worker_running` is false until the hook succeeds; worker `.stop(
 must join before lock release. The implemented hook starts the real sequential
 worker; SystemClock scheduling is verified against a real mock Uvicorn server.
 
-`auth.hash_password(password) -> str` requires 10..1024 characters and Argon2id;
-`verify_password(password, encoded) -> bool`. `create_user(username,password,
-role='staff', *,settings,clock) -> User` strips/casefolds the unique username.
-Use these helpers for admin user creation. Password reset must revoke all user's
-sessions. `token_hash(token) -> str` is SHA256; session tokens have 32 random
-bytes encoded URL-safe, stored only in cookie `plg_session`; DB holds id_hash.
-Sessions last 12 hours; disabled users' existing sessions immediately fail.
-`current_user(request) -> User|None`, `require_user` and `require_admin` are
-FastAPI dependencies. `require_user` yields the public User dict, not a DB row
-containing password_hash. `ApiError(status_code,code,message)` produces the global
-error envelope. Username+IP login failures are limited to 10 per rolling 15 min.
+Migration 004 inserts a fixed local identity (username `local`, role `admin`,
+active=true) idempotently. If an old DB already has that username, its ID is kept
+and it becomes admin. Existing users, products, jobs and all foreign keys remain
+untouched. `current_user`, `require_user` and `require_admin` return the public
+local user from app.state.local_user, without reading cookies. All HTTP lists,
+queries, images and exports are visible across historical owners by default;
+explicit owner_id filters still work. Legacy DB session/login tables are retained
+for compatible restores but unused. Login/logout/user-admin routes and UI, password
+CLI commands and login rate limiting have been removed.
 
-All unsafe methods POST/PUT/PATCH/DELETE need `X-CSRF-Token` matching the current
-session, globally enforced even on routes added by other workers. Only the exact
-`/api/auth/login` path is exempt. All route implementations still enforce user,
-role and ownership. Use 404 for a staff user's foreign product/job/image/export ID
-to avoid disclosing existence; 403 for a staff caller of an admin route. No raw
-keys, password hashes, cookie tokens, raw provider error text or private prompt
-text in staff JSON, logs or exports. Templates must autoescape; JS uses textContent.
+`RequestSecurityMiddleware` rejects missing, duplicate or unapproved Host headers
+with 400 invalid_host. Approved values are 127.0.0.1:<actual socket port>,
+localhost:<port>, [::1]:<port> (case insensitive hostname). It preserves request
+body caps, CSP, error sanitization and other security headers. POST/PUT/PATCH/DELETE
+always need X-CSRF-Token matching a secrets.token_urlsafe per-process launch token;
+missing/wrong token gives 403 csrf_failed, with no exempt login route. Templates
+render `<meta name="csrf-token">`; fetch/XHR share the token in memory, never
+localStorage. GET /api/auth/me returns the local user and token with no-store.
+`ApiError(status_code,code,message)` produces the existing error envelope.
+
+`python -m app.desktop [--dev] [--port N]` bootstraps .env, acquires worker.lock,
+migrates, reserves a free 127.0.0.1 socket (or the requested port), starts an
+in-process uvicorn.Server in a background thread without signal handlers, waits
+for /api/health, and opens pywebview at 1400x900. Windows forces Edge WebView2.
+Window close sets should_exit, joins the server, stops/joins the queue worker and
+releases the lock. Lock contention shows a friendly Vietnamese message. --dev
+sets debug logs and pywebview debug. Browser debugging still works with a single
+Uvicorn process on loopback. No executable is built for T9.
+
+Before preparation, desktop.main configures stdout/stderr as UTF-8 with replacement
+errors; absent streams and Python logging write to user_dir()/data/logs/desktop.log.
+The standalone launcher uses encoding-safe output and the same fallback path.
+Startup failures log sanitized exception messages and source locations before the
+dialog, excluding Pydantic settings inputs, traceback source lines and locals.
+Configured secrets and credential patterns are redacted from the diagnostic file.
+
+All templates load static/desktop.js. Window drag events show a pointer-transparent
+overlay; only .txt drops call /api/admin/apikeys/ingest using file.text(). Mixed
+image/text drops still upload images in the image zone. The toast is
+“Đã thêm N key, bỏ qua M key trùng, K dòng không hợp lệ”. A header badge counts
+ready keys, turns red at zero with a visible key-drop hint, and refreshes after
+ingest and quota polling. Admin user management and logout UI are absent.
 
 ## Storage and state semantics
 
@@ -435,8 +461,8 @@ All JSON is UTF-8, snake_case. Object members below are the exact public keys;
 nullable means present with null, not omitted. Request fields marked optional
 may be omitted; reject unrecognized JSON request keys. All IDs strings, booleans
 JSON bools (not SQLite 0/1), timestamps UTC ISO text, tags/warnings/errors arrays.
-Authenticated GET requests never require CSRF; every unsafe request does, except
-login. Session expiry/disabled user returns 401. Validation 422, ownership 404,
+GET requests never require CSRF; every unsafe request does. Invalid Host returns
+400, missing/wrong launch token 403. Validation 422, unknown resource 404,
 version/active-state conflict 409, rate-limit 429; unexpected errors 500 without
 tracebacks. All errors are exactly `{"error":{"code":"str","message":"str"}}`.
 Do not serialize RequestValidationError input or any request secrets.
@@ -449,7 +475,7 @@ without an entity is `{"ok":true}` (200); no 204 is used.
 
 `User`:
 ```json
-{"id":"uuid","username":"staff","role":"staff","active":true}
+{"id":"uuid","username":"local","role":"admin","active":true}
 ```
 
 `Evidence` is exactly product_type, visible_text, design_summary (strings).
@@ -496,16 +522,15 @@ raw provider text, private prompt or key. Client sees current listing via produc
 images is Image[], current_revision is Revision|null, latest_job is Job|null.
 `verified_facts` is arbitrary JSON object; never substitute it into system text.
 
-## Authentication (T1, implemented)
+## Local identity (T9)
 
 | Method/path | Request | 200 response |
 | --- | --- | --- |
-| POST /api/auth/login | `{"username":"staff","password":"entered password"}` | `{"user":User,"csrf_token":"token"}` + HttpOnly/SameSite=Lax session cookie |
-| GET /api/auth/me | none | `{"user":User,"csrf_token":"token"}` |
-| POST /api/auth/logout | no body, CSRF header | `{"ok":true}` + revoke and delete cookie |
+| GET /api/auth/me | none | `{"user":User,"csrf_token":"launch token"}` |
+| GET /api/health | none | `{"ok":true,"worker_running":true}` |
 
-Login/me/logout set Cache-Control: no-store. Do not store passwords/session
-cookie/CSRF in localStorage. JS keeps CSRF in memory and refetches /me on reload.
+`User` is the fixed local admin. /me sets Cache-Control: no-store. Login/logout
+and /api/admin/users* return 404 when requested with a valid launch token.
 
 ## Products (T3)
 
@@ -524,7 +549,7 @@ cookie/CSRF in localStorage. JS keeps CSRF in memory and refetches /me on reload
 | GET /api/products/{id}/images/{image_id}/full | none | 200 processed, metadata-stripped image bytes + actual Content-Type |
 
 Declare literal merge/profile routes before dynamic IDs. Image routes require
-session/ownership and Cache-Control: private; full serves processed preview,
+local access and Cache-Control: private; full serves processed preview,
 never arbitrary filenames from a URL. Use FileResponse only after resolving
 inside DATA_DIR and comparing image.product_id to product.id.
 
@@ -619,9 +644,9 @@ the first current key. Disabled/blocked states persist across process restarts.
 ## Export (T3)
 
 `ExportFilters` request object: optional `product_ids` (list[str] or null = all
-owned matching rows), `include_drafts` (default false), `owner_id` (admin only,
-null defaults caller). Passing explicit foreign IDs returns 404, not silent
-omission. Approved-only omits unapproved/stale rows. Including drafts retains
+matching rows across all owners), `include_drafts` (default false), `owner_id`
+(optional historical owner filter; null means all). Unknown explicit IDs return
+404, not silent omission. Approved-only omits unapproved/stale rows. Including drafts retains
 status/warnings, never pretends approval. Preview and export use identical filters.
 
 Export column order: sku, image_filename, title, description, tags, marketplace,
@@ -636,7 +661,7 @@ CSV/XLSX, array for JSON/preview. No host paths, prompt text or keys.
 | POST /api/exports/preview | ExportFilters | 200 `{"columns":["sku","image_filename","title","description","tags","marketplace","language","status","created_by","updated_at","warnings"],"rows":[ExportRow],"row_count":0,"include_drafts":false}` |
 | POST /api/exports | `{"format":"csv","filters":ExportFilters}` | 201 Export |
 | GET /api/exports | pagination, optional owner_id admin filter | Export list envelope |
-| GET /api/exports/{id}/download | none | file bytes; authenticated owner/admin, attachment filename |
+| GET /api/exports/{id}/download | none | file bytes; local access across historical owners, attachment filename |
 
 Preview rows at most 5; row_count is full eligible count. ExportRow has exactly
 the column keys, tags/warnings arrays, all other values strings. `Export`:
@@ -651,14 +676,6 @@ CSV BOM/quote all and formula protection; XLSX explicit text; JSON tags array.
 
 Every /api/admin route uses Depends(require_admin). All mutations audit actor ID,
 action and safe entity/details. Never return password hashes or stored key values.
-
-GET `/api/admin/users` pagination => User list envelope. POST `/api/admin/users`
-with `{"username":"staff","password":"entered password","role":"staff"}` =>
-201 User; password >=10 and not logged. PATCH `/api/admin/users/{id}` with optional
-`{"active":false,"role":"staff"}` => User; protect last active admin and prevent
-locking own account (409 last_admin/self_disable). POST
-`/api/admin/users/{id}/reset-password` with `{"password":"entered password"}` =>
-`{"ok":true}` and revoke all sessions. Unknown user 404; duplicate username 409.
 
 GET `/api/admin/settings` => exactly:
 ```json
@@ -734,9 +751,9 @@ actor_id/entity_id actual string/null, details decoded sanitized_details_json.
 Admin export history uses GET /api/exports?owner_id=...; admin jobs/quotas reuse
 the T2 endpoints above. Do not create a second quota counting path in admin.
 
-HTML GET `/login`, `/` (workspace) and `/admin`: /login public, / redirects to
-/login without session, /admin redirects without session and returns 403 for staff.
-UI calls /api/auth/me for CSRF and /api/profiles for active choices. Local polling
+HTML GET `/` (workspace) and `/admin` both work without cookies. /login is removed.
+UI gets its launch token from the base template meta or /api/auth/me and loads
+/api/profiles for active choices. Local polling
 at 2.5 seconds hits /api/products, /api/jobs and /api/quota only. External JS/CSS
 under /static, no inline handlers/scripts/styles/CDN; CSP is enforced by T1.
 
@@ -747,7 +764,7 @@ The shared Windows pytest temp ACL is inaccessible on this host, so conftest
 sets a unique base temp inside ignored `.pytest_cache/tmp/` unless a caller
 provided --basetemp. This keeps the exact `python -m pytest -q` command usable.
 Python 3.14 was available and used; 3.12+ syntax is retained. The factory can be
-constructed without an APP_SECRET_KEY; starting it still validates the secret.
+constructed and started without an APP_SECRET_KEY; T9 generates one if blank.
 Backup/restore roundtrip tests cover DB revisions/jobs/quota and, in T5 integration,
 CLI bundles including byte-identical image and export directories. Low-level DB
 helpers remain database-only; operators stop the server before a bundle snapshot.
@@ -771,7 +788,7 @@ Fresh DATA_DIR with generated APP_SECRET_KEY and GEMINI_MOCK=1:
 exited 0 with no pending migrations. CLI backup also exited 0. The directory had
 mock.sqlite3 and no app.sqlite3. `python -c "from app.main import create_app;
 create_app(start_worker=False)"` exited 0 with APP_SECRET_KEY absent. Normal
-lifespan still refuses missing secrets. `pip check` reported no broken
+T9 lifespan permits missing APP_SECRET_KEY. `pip check` reported no broken
 requirements; `compileall -q app tests` passed. The installed google-genai accepts
 HttpRetryOptions(attempts=1) and MINIMAL thinking config in an offline check.
 
@@ -835,12 +852,11 @@ docs/CONTRACTS.md
 ```
 
 Implementation details beyond the plan: lazy factory configuration reconciles
-the required no-env import/factory smoke with mandatory startup secrets; pytest
+the required no-env import/factory smoke with deferred settings; pytest
 uses an ignored per-run temp directory because the shared host temp ACL denied
 access. Added products profile/language/type fields and revision errors_json/
 cache_key to support the agreed downstream validation/cache/staleness contracts.
-Secure cookies can be forced by a constructor-only option without adding an
-extra environment key. At T1 completion, real Gemini, engine, content endpoints,
+T9 removed the constructor-only Secure cookie option. At T1 completion, real Gemini, engine, content endpoints,
 UI and administration were reserved for T2/T3/T4; they are now implemented.
 
 ### Coordinator addition: reject current revision
@@ -888,16 +904,11 @@ headers. It logs only the exception class. A stream that already started is clos
 without exposing error text.
 
 start.bat/start.sh enter their own directory, select Python >=3.12, create the
-venv/install requirements, prepare .env/secret, run app.cli migrate, create the
-first admin interactively, then start one Uvicorn process and open the browser.
-The shared app.launcher reads dotenv through Settings, never shell-evaluates it.
-Missing .env is copied from .env.example and setup continues. Interactive real-mode
-startup without a key uses getpass to request GEMINI_API_KEY or M for mock, then
-atomically persists the selection with restricted file permissions. Non-interactive
-startup without key/mock continues with a Vietnamese hint; the worker idles until
-keys are added through administration. Empty interactive input likewise continues. Dependencies
-install only when requirements.txt differs from the SHA-256 stamp inside .venv.
-Windows error paths and server exit pause so a double-clicked console stays visible.
+venv and install requirements only when the SHA-256 stamp differs. They run
+app.desktop; dev.bat does the same with --dev and never changes GEMINI_MOCK.
+app.launcher keeps only prepare/address, bootstraps a restricted .env from the
+bundled example without prompts and accepts missing keys. Desktop owns migrations,
+port selection and window/server lifecycle. Windows error/normal exit paths pause.
 
 tests/test_e2e.py exercises real HTTP/services without cross-module monkeypatches:
 partial uploads/merge/generate/edit/refresh/approve/safe exports/ownership/audit,
@@ -906,6 +917,6 @@ RPM limits, restart interruption/quota persistence, key rotation/Test API/runtim
 limiter and CLI DB+images+exports restore. scripts/mock_server_smoke.py verifies an
 actual Uvicorn process and SystemClock worker with >=5s dispatch spacing, then
 stops it. scripts/verify_windows_startup.py verifies start.bat from a different cwd
-and installation path containing spaces through the interactive first-admin prompt.
+and installation path containing spaces with pywebview mocked (no native window).
 tests/live/test_smoke.py is skipped unless RUN_LIVE_GEMINI=1 and GEMINI_API_KEY are
 set; it consumes one real reservation/request and has not been run for delivery.

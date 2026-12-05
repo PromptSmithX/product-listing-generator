@@ -60,11 +60,6 @@ class ProfileConstraints(StrictModel):
         return self
 
 
-class LoginRequest(StrictModel):
-    username: str = Field(min_length=1, max_length=128)
-    password: str = Field(min_length=1, max_length=1024, repr=False)
-
-
 class UserResponse(StrictModel):
     id: str
     username: str

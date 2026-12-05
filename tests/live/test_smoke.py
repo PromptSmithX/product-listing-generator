@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.auth import create_user
+from app.auth import public_user
 from app.clock import SystemClock
 from app.config import Settings
 from app.db import connect, migrate
@@ -22,7 +22,8 @@ def test_one_live_multimodal_request(tmp_path):
     settings = Settings.for_tests(DATA_DIR=tmp_path / "live-only", GEMINI_MOCK=False, GEMINI_API_KEY=os.environ["GEMINI_API_KEY"])
     migrate(settings)
     clock = SystemClock()
-    admin = create_user("live-smoke", uuid4().hex, "admin", settings=settings, clock=clock)
+    with closing(connect(settings)) as conn:
+        admin = public_user(conn.execute("SELECT * FROM users WHERE username='local'").fetchone())
     job = enqueue_jobs(product_ids=[], user=admin, mode="test_api", idempotency_key=uuid4().hex, settings=settings, clock=clock)[0]
     worker = Worker(settings=settings, gemini_client=RealGeminiClient(settings), clock=clock)
     assert worker.run_once()

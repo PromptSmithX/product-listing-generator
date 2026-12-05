@@ -8,8 +8,9 @@ from uuid import uuid4
 
 from app.config import Settings, get_settings
 from app.models import utcnow
+from app.paths import resource_path
 
-MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+MIGRATIONS_DIR = resource_path("app/migrations")
 
 
 def connect(settings: Settings | None = None) -> sqlite3.Connection:

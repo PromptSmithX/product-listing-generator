@@ -1,20 +1,24 @@
 """Validated environment configuration; secrets never appear in repr/JSON."""
 import re
+import ipaddress
+import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+from app.paths import resource_path, user_dir
+
+ROOT_DIR = resource_path("")
 MODEL = "gemini-3.1-flash-lite"
 UPLOAD_REQUEST_FILES = 20
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=True)
+    model_config = SettingsConfigDict(env_file=user_dir() / ".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=True)
 
     GEMINI_API_KEY: SecretStr = Field(default=SecretStr(""), exclude=True, repr=False)
     GEMINI_API_KEYS: SecretStr = Field(default=SecretStr(""), exclude=True, repr=False)
@@ -22,7 +26,7 @@ class Settings(BaseSettings):
     GEMINI_PROJECT_LABEL: str = "internal-free-project"
     APP_HOST: str = "127.0.0.1"
     APP_PORT: int = Field(default=8765, ge=1, le=65535)
-    APP_SECRET_KEY: SecretStr = Field(exclude=True)
+    APP_SECRET_KEY: SecretStr = Field(default_factory=lambda: SecretStr(secrets.token_urlsafe(48)), exclude=True, repr=False)
     PROVIDER_RPM: int = Field(default=15, gt=0)
     PROVIDER_RPD: int = Field(default=500, gt=0)
     APP_RPM: int = Field(default=12, gt=0)
@@ -41,11 +45,10 @@ class Settings(BaseSettings):
     DEFAULT_LANGUAGE: str = "en-US"
     GEMINI_MOCK: bool = False
     DATA_DIR: Path = Path("./data")
-    _cookie_secure: bool = PrivateAttr(default=False)
 
-    def __init__(self, *, _cookie_secure: bool = False, **values: Any) -> None:
+    def __init__(self, **values: Any) -> None:
+        values.setdefault("_env_file", user_dir() / ".env")
         super().__init__(**values)
-        self._cookie_secure = _cookie_secure
 
     @field_validator("GEMINI_TPM_LIMIT", mode="before")
     @classmethod
@@ -62,11 +65,25 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_limits(self) -> "Settings":
         if not self.APP_SECRET_KEY.get_secret_value().strip():
-            raise ValueError("APP_SECRET_KEY is required")
+            self.APP_SECRET_KEY = SecretStr(secrets.token_urlsafe(48))
         if self.APP_RPM > self.PROVIDER_RPM or self.APP_RPD > self.PROVIDER_RPD:
             raise ValueError("Application quota cannot exceed provider quota")
+        self.validate_host(self.APP_HOST)
+        if not self.DATA_DIR.is_absolute():
+            self.DATA_DIR = user_dir() / self.DATA_DIR
         ZoneInfo(self.QUOTA_TIMEZONE)
         return self
+
+    @staticmethod
+    def validate_host(host: str) -> str:
+        if host == "localhost":
+            return host
+        try:
+            if ipaddress.ip_address(host).is_loopback:
+                return host
+        except ValueError:
+            pass
+        raise ValueError("Ứng dụng chỉ chạy cục bộ. APP_HOST phải là 127.0.0.1, localhost hoặc ::1 (loopback).")
 
     @property
     def db_path(self) -> Path:
@@ -76,10 +93,6 @@ class Settings(BaseSettings):
         values = re.split(r"[,\r\n]+", self.GEMINI_API_KEYS.get_secret_value())
         values.append(self.GEMINI_API_KEY.get_secret_value())
         return list(dict.fromkeys(value.strip() for value in values if value.strip()))
-
-    @property
-    def cookie_secure(self) -> bool:
-        return self._cookie_secure
 
     @property
     def upload_request_files(self) -> int:

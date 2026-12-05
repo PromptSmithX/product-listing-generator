@@ -69,21 +69,19 @@ def test_all_invalid_upload_reports_per_file_errors(staff_client, settings):
     assert not list((settings.DATA_DIR / "images").rglob("*.*"))
 
 
-def test_ownership_every_product_image_mutation(staff_client, second_staff_client, tiny_png):
+def test_local_user_can_read_and_edit_legacy_products(staff_client, tiny_png, create_user, db):
     product = upload(staff_client, tiny_png)
-    foreign = second_staff_client
+    legacy = create_user(username="historical-owner")
+    db.execute("UPDATE products SET owner_id=? WHERE id=?", (legacy["id"], product["id"]))
     prefix = f'/api/products/{product["id"]}'
-    assert foreign.get(prefix).status_code == 404
-    assert foreign.get(product["images"][0]["thumb_url"]).status_code == 404
-    assert foreign.get(product["images"][0]["full_url"]).status_code == 404
-    assert foreign.patch(prefix, json={"expected_updated_at": product["updated_at"], "sku": "1"}).status_code == 404
-    assert foreign.post(prefix + "/revisions", json={"base_revision_id": None, "title": "foo"}).status_code == 404
-    assert foreign.post(prefix + "/approve", json={"revision_id": str(uuid4())}).status_code == 404
-    assert foreign.post(prefix + "/reject", json={"revision_id": str(uuid4())}).status_code == 404
-    assert foreign.delete(prefix).status_code == 404
-    assert foreign.get("/api/products").json()["total"] == 0
-    other = upload(foreign, tiny_png)
-    assert foreign.post("/api/products/merge", json={"product_ids": [other["id"], product["id"]], "expected_updated_at": {other["id"]: other["updated_at"], product["id"]: product["updated_at"]}}).status_code == 404
+    assert staff_client.get(prefix).status_code == 200
+    assert staff_client.get(product["images"][0]["thumb_url"]).status_code == 200
+    assert staff_client.get(product["images"][0]["full_url"]).status_code == 200
+    assert staff_client.get("/api/products").json()["total"] == 1
+    edited = staff_client.patch(prefix, json={"expected_updated_at": product["updated_at"], "sku": "legacy"})
+    assert edited.status_code == 200
+    assert edited.json()["owner_id"] == legacy["id"]
+    assert staff_client.delete(prefix).status_code == 200
 
 
 def test_revision_edit_stale_optimism_and_approval(staff_client, tiny_png):
@@ -223,7 +221,7 @@ def test_admin_visibility_and_foreign_image_id(staff_client, admin_client, tiny_
     assert admin_client.get(first["images"][0]["full_url"]).status_code == 200
     assert admin_client.get("/api/products").json()["total"] == 2
     assert staff_client.get(f'/api/products/{first["id"]}/images/{second["images"][0]["id"]}/full').status_code == 404
-    assert staff_client.get("/api/products", params={"owner_id": first["owner_id"]}).status_code == 403
+    assert staff_client.get("/api/products", params={"owner_id": first["owner_id"]}).status_code == 200
 
 
 def test_sku_mapping_preserves_zeroes_and_rejects_bad_requests(staff_client, tiny_png):
@@ -311,7 +309,7 @@ def test_purged_full_returns_410_thumb_survives_and_refresh_is_blocked(staff_cli
     response = staff_client.get(image["full_url"])
     assert response.status_code == 410 and response.json()["error"]["code"] == "image_purged"
     assert staff_client.get(image["thumb_url"]).status_code == 200
-    assert second_staff_client.get(image["full_url"]).status_code == 404
+    assert second_staff_client.get(image["full_url"]).status_code == 410
     assert staff_client.get(f'/api/products/{product["id"]}').json()["current_revision_id"] == product["current_revision_id"]
     def unexpected_enqueue(**kwargs):
         raise AssertionError("Purged images must be rejected before enqueue")

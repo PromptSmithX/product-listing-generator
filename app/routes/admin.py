@@ -17,8 +17,9 @@ from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFi
 from dotenv.parser import parse_stream
 from pydantic import Field, ValidationError
 
-from app.auth import ApiError, create_user, hash_password, public_user, require_admin
+from app.auth import ApiError, require_admin
 from app.config import ROOT_DIR, Settings
+from app.paths import user_dir
 from app.db import connect, tx_immediate
 from app.models import utcnow
 from app.schemas import ProfileConstraints, StrictModel
@@ -30,23 +31,6 @@ def private_response(response: Response) -> None:
 
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(require_admin), Depends(private_response)])
-# Match BaseSettings' default dotenv path in the host process working directory.
-ENV_PATH = Path(".env").resolve()
-
-
-class UserCreate(StrictModel):
-    username: str = Field(min_length=1, max_length=128)
-    password: str = Field(min_length=10, max_length=1024, repr=False)
-    role: Literal["staff", "admin"] = "staff"
-
-
-class UserPatch(StrictModel):
-    active: bool | None = None
-    role: Literal["staff", "admin"] | None = None
-
-
-class PasswordReset(StrictModel):
-    password: str = Field(min_length=10, max_length=1024, repr=False)
 
 
 class SettingsPatch(StrictModel):
@@ -122,60 +106,6 @@ def envelope(items: list[Any], total: int, page: int, page_size: int) -> dict[st
 def profile_wire(row: sqlite3.Row) -> dict[str, Any]:
     return {"id": row["id"], "version": row["version"], "name": row["name"], "language": row["language"],
             "constraints": json.loads(row["constraints_json"]), "prompt_version_id": row["prompt_version_id"], "active": bool(row["active"])}
-
-
-@router.get("/users")
-def users(request: Request, page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100)):
-    with closing(connect(request.app.state.settings)) as conn:
-        total = conn.execute("SELECT count(*) FROM users").fetchone()[0]
-        items = [public_user(r) for r in conn.execute("SELECT * FROM users ORDER BY created_at DESC,id ASC LIMIT ? OFFSET ?", (page_size, (page - 1) * page_size))]
-    return envelope(items, total, page, page_size)
-
-
-@router.post("/users", status_code=201)
-def add_user(body: UserCreate, request: Request, user: dict[str, Any] = Depends(require_admin)):
-    try:
-        result = create_user(body.username, body.password, body.role, settings=request.app.state.settings, clock=request.app.state.clock)
-    except sqlite3.IntegrityError:
-        raise ApiError(409, "duplicate_username", "Tên tài khoản đã tồn tại.") from None
-    except ValueError:
-        raise ApiError(422, "invalid_user", "Thông tin tài khoản không hợp lệ.") from None
-    with tx_immediate(settings=request.app.state.settings) as conn:
-        audit(conn, request, user, "user.create", result["id"], {"role": body.role})
-    return result
-
-
-@router.patch("/users/{user_id}")
-def update_user(user_id: str, body: UserPatch, request: Request, user: dict[str, Any] = Depends(require_admin)):
-    changes = body.model_dump(exclude_unset=True)
-    if not changes or any(value is None for value in changes.values()):
-        raise ApiError(422, "invalid_user", "Cần thay đổi hợp lệ.")
-    with tx_immediate(settings=request.app.state.settings) as conn:
-        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-        if row is None:
-            raise ApiError(404, "user_not_found", "Không tìm thấy tài khoản.")
-        active, role = changes.get("active", bool(row["active"])), changes.get("role", row["role"])
-        if user_id == user["id"] and not active:
-            raise ApiError(409, "self_disable", "Không thể khóa tài khoản đang sử dụng.")
-        if row["active"] and row["role"] == "admin" and (not active or role != "admin"):
-            if conn.execute("SELECT count(*) FROM users WHERE active=1 AND role='admin'").fetchone()[0] <= 1:
-                raise ApiError(409, "last_admin", "Phải giữ ít nhất một quản trị viên hoạt động.")
-        conn.execute("UPDATE users SET active=?,role=? WHERE id=?", (int(active), role, user_id))
-        if not active:
-            conn.execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (utcnow(request.app.state.clock), user_id))
-        audit(conn, request, user, "user.update", user_id, changes)
-        return public_user(conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone())
-
-
-@router.post("/users/{user_id}/reset-password")
-def reset_password(user_id: str, body: PasswordReset, request: Request, user: dict[str, Any] = Depends(require_admin)):
-    encoded = hash_password(body.password)
-    with tx_immediate(settings=request.app.state.settings) as conn:
-        if conn.execute("UPDATE users SET password_hash=? WHERE id=?", (encoded, user_id)).rowcount == 0:
-            raise ApiError(404, "user_not_found", "Không tìm thấy tài khoản.")
-        conn.execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (utcnow(request.app.state.clock), user_id))
-        audit(conn, request, user, "user.reset_password", user_id)
-    return {"ok": True}
 
 
 def settings_wire(settings: Settings, stored: dict[str, Any]) -> dict[str, Any]:
@@ -401,7 +331,7 @@ def restrict_key_file(path: Path) -> None:
 
 def key_pool_mutation(request, user, action, operation, ident=None):
     pool = request.app.state.key_pool
-    pool.env_path = Path(getattr(request.app.state, "env_path", ENV_PATH))
+    pool.env_path = Path(getattr(request.app.state, "env_path", user_dir() / ".env"))
     try:
         result = operation(pool)
     except KeyError:

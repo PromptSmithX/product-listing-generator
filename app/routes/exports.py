@@ -48,10 +48,10 @@ def list_exports(request: Request, page: int = Query(1, ge=1), page_size: int = 
                  owner_id: str | None = None, user: dict = Depends(require_user)):
     if user["role"] != "admin" and owner_id is not None:
         raise ApiError(403, "forbidden", "Owner filter is restricted to administrators.")
-    owner = owner_id or user["id"]
+    owner = owner_id if user["role"] == "admin" else user["id"]
     with closing(connect(request.app.state.settings)) as conn:
-        count = conn.execute("SELECT COUNT(*) FROM exports WHERE user_id=?", (owner,)).fetchone()[0]
-        rows = conn.execute("SELECT * FROM exports WHERE user_id=? ORDER BY created_at DESC,id ASC LIMIT ? OFFSET ?", (owner, page_size, (page - 1) * page_size)).fetchall()
+        count = conn.execute("SELECT COUNT(*) FROM exports WHERE (? IS NULL OR user_id=?)", (owner, owner)).fetchone()[0]
+        rows = conn.execute("SELECT * FROM exports WHERE (? IS NULL OR user_id=?) ORDER BY created_at DESC,id ASC LIMIT ? OFFSET ?", (owner, owner, page_size, (page - 1) * page_size)).fetchall()
     return {"items": [serialize_export(row) for row in rows], "total": count, "page": page, "page_size": page_size}
 
 

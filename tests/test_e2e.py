@@ -46,7 +46,7 @@ def approve(client, product):
     return ok(client.post(f'/api/products/{product["id"]}/approve', json={"revision_id": product["current_revision"]["id"], "acknowledged": True}))["product"]
 
 
-def test_staff_workflow_exports_and_isolation(staff_client, second_staff_client, admin_client, settings, fake_clock, fake_gemini, tiny_png):
+def test_local_workflow_exports_and_shared_visibility(staff_client, second_staff_client, admin_client, settings, fake_clock, fake_gemini, tiny_png):
     response = ok(staff_client.post("/api/products", files=[
         ("files", ("front.png", tiny_png, "image/png")),
         ("files", ("bad.png", b"invalid image", "image/png")),
@@ -101,16 +101,16 @@ def test_staff_workflow_exports_and_isolation(staff_client, second_staff_client,
         else:
             rows = download.json()
             assert len(rows) == 1 and rows[0]["status"] == "approved" and rows[0]["sku"].startswith("=")
-    assert ok(second_staff_client.get("/api/products"))["items"] == []
-    assert ok(second_staff_client.get("/api/jobs"))["items"] == []
-    assert ok(second_staff_client.get("/api/exports"))["items"] == []
+    assert ok(second_staff_client.get("/api/products"))["total"] == 2
+    assert ok(second_staff_client.get("/api/jobs"))["total"] == 2
+    assert ok(second_staff_client.get("/api/exports"))["total"] == 3
     for path in (f'/api/products/{product["id"]}', product["images"][0]["full_url"], f'/api/jobs/{job["id"]}', f'/api/exports/{export_ids[0]}/download'):
-        assert second_staff_client.get(path).status_code == 404
+        assert second_staff_client.get(path).status_code == 200
     assert ok(admin_client.get("/api/products"))["total"] == 2
     assert ok(admin_client.get("/api/admin/exports"))["total"] == 3
     staff_quota, admin_quota = ok(staff_client.get("/api/quota")), ok(admin_client.get("/api/admin/overview"))["quota"]
     assert staff_quota["used_today"] == admin_quota["used_today"] == 2
-    assert staff_quota["user_used_today"] == 2 and admin_quota["user_used_today"] == 0
+    assert staff_quota["user_used_today"] == 2 and admin_quota["user_used_today"] == 2
     assert staff_quota["remaining_today"] == settings.APP_RPD - 2
     actions = {row["action"] for row in ok(admin_client.get("/api/admin/audit"))["items"]}
     assert {"listing.edit", "listing.approve"} <= actions
@@ -155,9 +155,8 @@ def test_purged_images_fail_before_cache_and_evidence_refresh(staff_client, sett
     assert worker.run_once()
     product = approve(staff_client, product)
     fake_clock.advance(31 * 86400)
-    # Re-login because sessions last 12h; upload fixture's login is a real route.
-    login = ok(staff_client.post("/api/auth/login", json={"username": "staff", "password": "test-password-123"}))
-    staff_client.headers["X-CSRF-Token"] = login["csrf_token"]
+    identity = ok(staff_client.get("/api/auth/me"))
+    staff_client.headers["X-CSRF-Token"] = identity["csrf_token"]
     images.cleanup_retention(settings=settings, clock=fake_clock, retention_days=30, active_product_ids=[])
     for mode in ("generate_all", "refresh_from_title"):
         response = staff_client.post("/api/jobs", json={"product_ids": [product["id"]], "idempotency_key": uuid4().hex, "mode": mode, "confirm_quota": True})
@@ -282,7 +281,7 @@ def test_unexpected_error_is_contained_without_secret_or_traceback(app, caplog):
     def fail():
         raise RuntimeError("sensitive-key-or-prompt-must-not-leak")
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
         response = client.get("/integration-error")
         assert response.status_code == 500
         assert response.json()["error"]["code"] == "internal_error"

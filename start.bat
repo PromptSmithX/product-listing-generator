@@ -41,33 +41,9 @@ set "PLG_ERROR=Không thể lưu dấu kiểm tra dependencies trong .venv."
 if errorlevel 1 goto fail
 
 :prepare
-echo Đang chuẩn bị cấu hình và API key...
-set "PLG_ERROR=Chuẩn bị cấu hình thất bại. Kiểm tra .env, API key hoặc chọn GEMINI_MOCK=1."
-".venv\Scripts\python.exe" -m app.launcher prepare
-if errorlevel 1 goto fail
-echo Đang cập nhật cơ sở dữ liệu...
-set "PLG_ERROR=Không thể cập nhật cơ sở dữ liệu. Kiểm tra cấu hình và quyền ghi DATA_DIR."
-".venv\Scripts\python.exe" -m app.cli migrate
-if errorlevel 1 goto fail
-echo Đang kiểm tra tài khoản quản trị...
-set "PLG_ERROR=Chưa tạo được tài khoản admin. Chạy lại và nhập thông tin tài khoản."
-".venv\Scripts\python.exe" -m app.launcher admin
-if errorlevel 1 goto fail
-set "APP_HOST="
-set "APP_PORT="
-set "PLG_ERROR=Không đọc được host và port. Kiểm tra APP_HOST và APP_PORT trong .env."
-for /f "tokens=1,2" %%A in ('".venv\Scripts\python.exe" -m app.launcher address') do (
-    set "APP_HOST=%%A"
-    set "APP_PORT=%%B"
-)
-if not defined APP_HOST goto fail
-if not defined APP_PORT goto fail
-echo Đang khởi động ứng dụng tại %APP_HOST%:%APP_PORT%...
-set "PLG_ERROR=Không mở được trình duyệt tự động. Kiểm tra quyền chạy Python."
-start "" /b ".venv\Scripts\python.exe" -m app.launcher browser
-if errorlevel 1 goto fail
-set "PLG_ERROR=Máy chủ đã dừng do lỗi. Kiểm tra thông báo phía trên và port đang sử dụng."
-".venv\Scripts\python.exe" -m uvicorn app.main:app --host %APP_HOST% --port %APP_PORT% --workers 1
+echo Đang mở ứng dụng desktop...
+set "PLG_ERROR=Không mở được ứng dụng. Kiểm tra .env, quyền ghi thư mục và Edge WebView2 Runtime."
+".venv\Scripts\python.exe" -m app.desktop
 if errorlevel 1 goto fail
 echo Máy chủ đã dừng. Nhấn phím bất kỳ để đóng cửa sổ.
 pause

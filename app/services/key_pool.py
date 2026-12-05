@@ -7,6 +7,7 @@ from pathlib import Path
 from pydantic import SecretStr
 
 from app.config import Settings
+from app.paths import user_dir
 from app.db import tx_immediate
 from app.services.gemini import FakeGeminiClient, GeminiClient, RealGeminiClient
 from app.services.rate_limiter import runtime_settings, set_runtime
@@ -23,7 +24,7 @@ def valid_key(raw: str) -> bool:
 class KeyPool:
     def __init__(self, settings: Settings, client_factory=None):
         self.settings = settings
-        self.env_path = Path(".env")
+        self.env_path = user_dir() / ".env"
         self._factory = client_factory or (lambda raw: FakeGeminiClient() if settings.GEMINI_MOCK else RealGeminiClient(settings, api_key=raw))
         self._lock = threading.RLock()
         self._clients = {}

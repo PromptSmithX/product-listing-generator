@@ -9,15 +9,12 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.auth import create_user as insert_user
 from app.clock import FakeClock
 from app.config import Settings, override_settings
-from app.db import connect, migrate
+from app.db import connect, migrate, tx_immediate
 from app.main import create_app
-from app.models import Role
+from app.models import Role, utcnow
 from app.services.gemini import FakeGeminiClient
-
-TEST_PASSWORD = "test-password-123"
 
 
 def pytest_configure(config):
@@ -83,49 +80,49 @@ def app(settings, fake_clock, fake_gemini):
 
 @pytest.fixture
 def client(app):
-    with TestClient(app) as result:
+    with TestClient(app, base_url="http://127.0.0.1:8765") as result:
         yield result
 
 
 @pytest.fixture
 def create_user(settings, migrated_db, fake_clock):
-    def factory(role: Role | str = Role.staff, username: str | None = None, password: str = TEST_PASSWORD):
-        return insert_user(username or str(role), password, role, settings=settings, clock=fake_clock)
+    def factory(role: Role | str = Role.staff, username: str | None = None):
+        person = {"id": str(uuid4()), "username": username or str(role), "role": Role(role).value, "active": True}
+        with tx_immediate(settings=settings) as conn:
+            conn.execute("INSERT INTO users(id,username,password_hash,role,active,created_at) VALUES(?,?,'!',?,1,?)", (person["id"], person["username"], person["role"], utcnow(fake_clock)))
+        return person
     return factory
 
 
 @pytest.fixture
-def login():
-    def helper(client: TestClient, username: str = "staff", password: str = TEST_PASSWORD) -> str:
-        response = client.post("/api/auth/login", json={"username": username, "password": password})
+def launch_token():
+    def helper(client: TestClient) -> str:
+        response = client.get("/api/auth/me")
         assert response.status_code == 200, response.text
         return response.json()["csrf_token"]
     return helper
 
 
 @pytest.fixture
-def admin_client(app, create_user, login):
-    create_user(Role.admin)
-    with TestClient(app) as result:
-        token = login(result, "admin")
+def admin_client(app, launch_token):
+    with TestClient(app, base_url="http://127.0.0.1:8765") as result:
+        token = launch_token(result)
         result.headers["X-CSRF-Token"] = token
         yield result
 
 
 @pytest.fixture
-def staff_client(app, create_user, login):
-    create_user(Role.staff)
-    with TestClient(app) as result:
-        token = login(result)
+def staff_client(app, launch_token):
+    with TestClient(app, base_url="http://127.0.0.1:8765") as result:
+        token = launch_token(result)
         result.headers["X-CSRF-Token"] = token
         yield result
 
 
 @pytest.fixture
-def second_staff_client(app, create_user, login):
-    create_user(Role.staff, username="staff2")
-    with TestClient(app) as result:
-        token = login(result, "staff2")
+def second_staff_client(app, launch_token):
+    with TestClient(app, base_url="http://127.0.0.1:8765") as result:
+        token = launch_token(result)
         result.headers["X-CSRF-Token"] = token
         yield result
 
