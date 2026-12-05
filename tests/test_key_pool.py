@@ -190,13 +190,13 @@ def test_earliest_ready_deadline_across_keys_and_daily_mixed_with_backoff(engine
     assert result.reason == "backoff" and parse_utc(result.retry_at) == now + timedelta(seconds=20)
 
 
-def test_key_failures_can_exceed_max_attempts_but_server_errors_cannot(engine):
-    pool, clients, worker = configure(engine, {A: [GeminiError("rate_rpm")] * 4, B: [GeminiError("rate_rpm")] * 4})
+def test_key_failures_can_exceed_content_budget_within_total_cap(engine):
+    pool, clients, worker = configure(engine, {A: [GeminiError("rate_rpm")] * 2, B: [GeminiError("rate_rpm")] * 2})
     job = engine.enqueue(engine.make_product())
-    for _ in range(9):
+    for _ in range(5):
         assert worker.run_once()
         engine.clock.advance(60)
-    assert len(attempts(engine)) == 9
+    assert len(attempts(engine)) == 5
     assert engine.row("jobs", job["id"])["attempts"] == 1
     assert engine.row("jobs", job["id"])["state"] == "succeeded"
 
@@ -367,3 +367,105 @@ def test_ingest_failure_preserves_pool_and_both_env_keys(settings, tmp_path, mon
     assert pool.ids() == [key_id(A)] and settings.api_keys() == [A]
     assert pool.env_path.read_text(encoding="utf-8") == original
     assert not list(tmp_path.glob(".env-*.tmp"))
+
+
+@pytest.mark.parametrize("kind", ["rate_rpm", "rate_unknown"])
+@pytest.mark.parametrize("key_count", [1, 2])
+def test_key_error_total_cap_stops_automatic_retries(engine, kind, key_count):
+    pool, clients, worker = configure(engine, {A: [GeminiError(kind)] * 10, B: [GeminiError(kind)] * 10})
+    if key_count == 1:
+        pool.reload([A])
+    job = engine.enqueue(engine.make_product())
+    budget = engine.cfg.MAX_ATTEMPTS * key_count
+    for _ in range(budget):
+        assert worker.run_once()
+        engine.clock.advance(60)
+    row = engine.row("jobs", job["id"])
+    assert row["state"] == "failed" and row["attempts"] == 0
+    assert row["retry_at"] is None and row["finished_at"] is not None
+    assert len(attempts(engine)) == budget
+    assert all(r["result_code"] == "error" for r in attempts(engine))
+    for _ in range(3):
+        engine.clock.advance(3600)
+        assert not worker.run_once()
+    assert len(attempts(engine)) == budget
+
+
+def test_total_cap_applies_before_fast_failover_to_ready_key(engine):
+    engine.cfg.MAX_ATTEMPTS = 1
+    pool, _, worker = configure(engine, {A: [GeminiError("rate_rpm")], B: [GeminiError("rate_rpm")]})
+    job = engine.enqueue(engine.make_product())
+    assert worker.run_once()
+    engine.clock.advance(60)  # A is ready when B fails; cap must beat fast failover.
+    assert worker.run_once()
+    assert engine.row("jobs", job["id"])["state"] == "failed"
+    engine.clock.advance(60)
+    assert not worker.run_once()
+    assert len(attempts(engine)) == 2
+
+
+def test_unknown_circuit_opens_only_after_threshold_across_all_keys(engine):
+    from app.services.queue import CIRCUIT_ERROR_THRESHOLD, cancel_job
+    pool, _, worker = configure(engine, {A: [GeminiError("rate_unknown")] * 10, B: [GeminiError("rate_unknown")] * 10})
+    threshold = CIRCUIT_ERROR_THRESHOLD * len(pool.ids())
+    for index in range(threshold):
+        job = engine.enqueue(engine.make_product())
+        assert worker.run_once()
+        assert worker.limiter.snapshot()["circuit_open"] == (index == threshold - 1)
+        cancel_job(job["id"], user=engine.actor, settings=engine.cfg, clock=engine.clock)
+        engine.clock.advance(60)
+    assert [r["project_label"] for r in attempts(engine)] == [key_id(A), key_id(B)] * CIRCUIT_ERROR_THRESHOLD
+    queued = engine.enqueue(engine.make_product())
+    assert not worker.run_once()
+    assert engine.row("jobs", queued["id"])["state"] == "queued"
+    assert engine.scalar("SELECT value_json FROM app_settings WHERE key='consecutive_errors'") == str(threshold)
+
+
+def test_unknown_errors_on_one_key_do_not_open_pool_circuit(engine):
+    from app.services.queue import CIRCUIT_ERROR_THRESHOLD, cancel_job
+    pool, _, worker = configure(engine, {A: [GeminiError("rate_unknown")] * 10, B: [GeminiError("rate_unknown")]})
+    for _ in range(CIRCUIT_ERROR_THRESHOLD * len(pool.ids())):
+        # Force repeated A selections while B has never returned an unknown error.
+        engine.setting("last_key_index", 1)
+        job = engine.enqueue(engine.make_product())
+        assert worker.run_once()
+        cancel_job(job["id"], user=engine.actor, settings=engine.cfg, clock=engine.clock)
+        engine.clock.advance(60)
+        assert not worker.limiter.snapshot()["circuit_open"]
+    engine.setting("last_key_index", 0)
+    engine.enqueue(engine.make_product())
+    assert worker.run_once()  # B now confirms the same failure across the pool.
+    assert worker.limiter.snapshot()["circuit_open"]
+
+
+@pytest.mark.parametrize("interruption", [None, "server"])
+def test_unknown_error_streak_resets_on_success_or_other_error(engine, interruption):
+    from app.services.queue import cancel_job
+    pool, _, worker = configure(engine, {A: [GeminiError("rate_unknown"), GeminiError("rate_unknown")],
+                                        B: [GeminiError(interruption)] if interruption else []})
+    first = engine.enqueue(engine.make_product())
+    assert worker.run_once()
+    cancel_job(first["id"], user=engine.actor, settings=engine.cfg, clock=engine.clock)
+    engine.clock.advance(60)
+    second = engine.enqueue(engine.make_product())
+    assert worker.run_once()
+    assert engine.scalar("SELECT value_json FROM app_settings WHERE key='consecutive_errors'") == "0"
+    assert json.loads(engine.scalar("SELECT value_json FROM app_settings WHERE key='rate_unknown_keys'")) == []
+    cancel_job(second["id"], user=engine.actor, settings=engine.cfg, clock=engine.clock)
+    engine.clock.advance(60)
+    engine.enqueue(engine.make_product())
+    assert worker.run_once()
+    assert engine.scalar("SELECT value_json FROM app_settings WHERE key='consecutive_errors'") == "1"
+    assert not worker.limiter.snapshot()["circuit_open"]
+
+
+def test_unknown_circuit_threshold_excludes_disabled_keys(engine):
+    from app.services.queue import CIRCUIT_ERROR_THRESHOLD
+    pool, _, worker = configure(engine, {A: [GeminiError("rate_unknown")] * 10})
+    engine.setting("key_state", {key_id(B): {"disabled": True, "reason": "auth"}})
+    engine.enqueue(engine.make_product())
+    for index in range(CIRCUIT_ERROR_THRESHOLD):
+        assert worker.run_once()
+        assert worker.limiter.snapshot()["circuit_open"] == (index == CIRCUIT_ERROR_THRESHOLD - 1)
+        engine.clock.advance(60)
+    assert len(attempts(engine)) == CIRCUIT_ERROR_THRESHOLD

@@ -23,6 +23,7 @@ from app.services.key_pool import KeyPool
 from app.services.rate_limiter import RateLimiter, next_reset, runtime_settings, set_runtime
 
 logger = logging.getLogger(__name__)
+CIRCUIT_ERROR_THRESHOLD = 3
 
 
 def _json(value: Any) -> str:
@@ -336,6 +337,7 @@ class Worker:
             discarded = bool(job["discard_result"])
             conn.execute("UPDATE api_attempts SET result_code=?,finished_at=?,input_tokens=?,output_tokens=?,latency_ms=? WHERE id=?", ("discarded" if discarded else "success", timestamp, result.input_tokens, result.output_tokens, result.latency_ms, attempt_id))
             set_runtime(conn, "consecutive_errors", 0)
+            set_runtime(conn, "rate_unknown_keys", [])
             set_runtime(conn, "provider_rpd_blocked_date", None)
             stored: dict[str, Any] = {"metadata": metadata.model_dump(), "raw_text": result.raw_text, "revision_id": None, "source": source, "superseded": False}
             state = "succeeded"
@@ -402,9 +404,28 @@ class Worker:
             if error.kind == "model_not_found":
                 set_runtime(conn, "queue_paused", True)
                 set_runtime(conn, "queue_pause_reason", "model_not_found")
-            set_runtime(conn, "consecutive_errors", 0)
-            can_retry = (key_error or job["attempts"] < self.settings.MAX_ATTEMPTS) and job["mode"] != "test_api"
-            if key_error and other_usable:
+            enabled_ids = {ident for ident in ids if not states.get(ident, {}).get("disabled")}
+            if error.kind == "rate_unknown":
+                previous_count = int(runtime.get("consecutive_errors", 0))
+                failed_keys = set(runtime.get("rate_unknown_keys", [])) if previous_count else set()
+                failed_keys = (failed_keys | {key_id}) & enabled_ids
+                count = previous_count + 1
+                set_runtime(conn, "consecutive_errors", count)
+                set_runtime(conn, "rate_unknown_keys", sorted(failed_keys))
+                # Temporary blocks must still count: blocking the current key
+                # must not reduce this threshold to one key or trip the circuit
+                # while another enabled key has not failed in this streak.
+                if enabled_ids and failed_keys >= enabled_ids and count >= CIRCUIT_ERROR_THRESHOLD * len(enabled_ids):
+                    set_runtime(conn, "circuit_open", True)
+            else:
+                set_runtime(conn, "consecutive_errors", 0)
+                set_runtime(conn, "rate_unknown_keys", [])
+            total_attempts = conn.execute("SELECT count(*) FROM api_attempts WHERE job_id=?", (job_id,)).fetchone()[0]
+            within_total_budget = total_attempts < self.settings.MAX_ATTEMPTS * max(1, len(ids))
+            can_retry = within_total_budget and (key_error or job["attempts"] < self.settings.MAX_ATTEMPTS) and job["mode"] != "test_api"
+            if key_error and not within_total_budget:
+                message = (message[:320] + " · Đã hết số lượt thử trên các API key.")[:400]
+            if key_error and within_total_budget and other_usable:
                 state, deadline = "retry_wait", now + timedelta(seconds=1)
             elif error.kind == "rate_rpd" and can_retry:
                 state = "waiting_quota"

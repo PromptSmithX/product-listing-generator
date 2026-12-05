@@ -211,8 +211,10 @@ flight, then `success|error|discarded|interrupted`; error_code uses GeminiError.
 or a sanitized local code. quota_date counts reservations forever, even unknown
 outcomes. On rate_rpm/rate_rpd/rate_unknown/auth failures, jobs.attempts is
 decremented in error finalization, refunding only the job retry budget; the
-api_attempts row and user/key quota remain charged. Other failures still obey
-MAX_ATTEMPTS. New api_attempts.project_label values are opaque key ids; no schema
+api_attempts row and user/key quota remain charged. Automatic retries also stop
+once the job's total api_attempts reaches MAX_ATTEMPTS * max(1, current key count),
+including the fast fallback to another key. Other failures still obey the content
+MAX_ATTEMPTS budget. New api_attempts.project_label values are opaque key ids; no schema
 migration is needed. Legacy project-label rows count toward the first active key.
 Null finished_at never means free quota. Adjustments are nonnegative
 integers keyed by Pacific date in app_settings.external_used_adjustment, can only
@@ -347,8 +349,15 @@ def start_worker(*, settings: Settings, clock: Clock, pool: KeyPool | None = Non
 # usable key, retry_wait for 1s (including test_api), without spending job budget.
 # Otherwise preserve waiting_quota/rate retry behavior; test_api fails once when
 # no fallback key remains. Model404 pauses globally; auth pauses only if all keys
-# are disabled. Rate_unknown does not open a global circuit. Safety no retry,
-# parse/truncated at most one controlled retry. Existing global circuit still applies.
+# are disabled. Automatic retries additionally stop at MAX_ATTEMPTS * current key
+# count total reservations per job (minimum one key), preventing endless key errors.
+# Consecutive rate_unknown errors open the global circuit at
+# CIRCUIT_ERROR_THRESHOLD (3) * enabled key count, only after every enabled key
+# has returned rate_unknown during that streak. Temporarily blocked keys remain
+# in this denominator; disabled keys are excluded. Success or any other error
+# resets consecutive_errors and rate_unknown_keys. Admin circuit reset also
+# restarts the streak because consecutive_errors=0 discards previous coverage.
+# Safety no retry; parse/truncated at most one controlled retry.
 # Once/day retention purge must spare in-flight jobs and current quota audit rows.
 
 # services/cache.py

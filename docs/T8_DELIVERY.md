@@ -25,8 +25,14 @@ Auth pauses the queue only after all keys are disabled; missing model still paus
 globally. Key errors decrement jobs.attempts during finalization, refunding only
 the job retry budget: every API reservation, error outcome and user quota charge
 remains recorded. Other errors retain the existing MAX_ATTEMPTS and output retry
-rules. Test API preserves its existing terminal failure behavior when no fallback
-remains. New keys/reset can release daily-waiting jobs before midnight.
+rules. Automatic retries additionally stop once total reservations for the job
+reach MAX_ATTEMPTS * max(1, current key count), including fast failover, so repeated
+key failures cannot retry indefinitely. Consecutive rate_unknown errors open the
+global circuit at three times the enabled key count, only after every enabled
+key has returned rate_unknown in that streak. Temporarily blocked keys still
+count; disabled keys do not. Success or a different error resets the streak and
+its persisted key coverage. Test API preserves its terminal failure behavior when
+no fallback remains. New keys/reset can release daily-waiting jobs before midnight.
 
 ## Administration and startup
 
@@ -59,15 +65,20 @@ Coverage includes round robin, concurrent reservations, RPM/TPM independence,
 legacy merge, ingest counts and atomic writes, in-flight hot swap and secret
 absence across API responses, all SQLite tables, audit records and captured logs.
 
-Targeted suite: `139 passed in 39.41s`. Final full suite exited 0 with
+Follow-up targeted queue/pool suite: `81 passed in 30.61s`. Final full suite exited 0 with
 `RUN_LIVE_GEMINI=0`:
 
 ```text
 .venv\Scripts\python.exe -m pytest -q
-371 passed, 1 skipped in 105.06s (0:01:45)
+381 passed, 1 skipped in 108.30s (0:01:48)
 ```
 
 `git diff --check` and `node --check app/static/admin.js` also passed.
+
+Follow-up regressions verify single-key and multi-key total-attempt caps, including
+fast fallback to a ready key; the circuit threshold across different jobs; no
+global circuit from one key alone; disabled-key exclusion; and streak/coverage
+reset after success or a different failure.
 
 No live Gemini request was made and no real .env contents were read or printed.
 The worktree uses an ignored .venv junction to the repository's existing Windows
