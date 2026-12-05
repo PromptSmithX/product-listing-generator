@@ -34,6 +34,7 @@ export async function api(path, options = {}) {
     const messages = {
       empty_export: 'Chưa có nội dung để xuất. Hãy bấm Tạo nội dung trước.',
       export_save_failed: 'Không lưu được file Excel. Kiểm tra quyền ghi thư mục ứng dụng rồi thử lại.',
+      export_folder_failed: 'Không mở được thư mục. Hãy mở thư mục exports cạnh ứng dụng.',
       key_write_failed: 'Không lưu được API key. Kiểm tra quyền ghi thư mục ứng dụng.',
       version_conflict: 'Sản phẩm vừa thay đổi. Hãy thử lại.',
       images_required: 'Ảnh sản phẩm không còn trong ứng dụng. Hãy tải ảnh lên lại.',

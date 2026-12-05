@@ -206,7 +206,11 @@ async function exportExcel() {
     const desktop = document.body.dataset.desktop === 'true';
     const result = await api('/api/exports', { method: 'POST', body: { format: 'xlsx', filters: { include_drafts: true }, save_local: desktop } });
     const output = $('export-result'); output.replaceChildren(); output.hidden = false;
-    if (desktop) output.append(node('span', `Đã lưu ${result.row_count} sản phẩm vào: ${result.saved_path}`));
+    if (desktop) {
+      const openFolder = action('Mở thư mục', () => api('/api/exports/open-folder', { method: 'POST', body: {} }));
+      openFolder.id = 'open-export-folder';
+      output.append(node('span', `Đã lưu ${result.row_count} sản phẩm vào: ${result.saved_path}`), openFolder);
+    }
     else {
       const link = node('a', 'Tải lại file Excel'); link.href = result.download_url; link.download = result.filename;
       output.append(node('span', `Đã xuất ${result.row_count} sản phẩm.`), link);

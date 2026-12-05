@@ -1,5 +1,22 @@
 # T10 delivery: one simple screen for staff
 
+## Follow-up: friendly filenames and opening the folder
+
+Desktop Excel copies now use `noi-dung-san-pham-YYYYMMDD-HHMMSS.xlsx` in local
+machine time, with -2, -3 and later suffixes for same-second collisions. Exclusive
+file creation protects existing files and concurrent exports. The saved full path
+stays in the status line, followed by Mở thư mục; its POST endpoint accepts only
+an empty body and opens the fixed app exports directory through os.startfile on
+Windows. Other platforms return success without any filesystem/OS action.
+
+Added coverage for local timestamp naming, preserved existing files, concurrent
+collisions, fixed-folder invocation, rejected path input, CSRF, non-Windows no-op
+and friendly OS errors. The native smoke also checks the friendly filename and
+drives the new button, intercepting only the OS open call to avoid launching an
+Explorer window during the hidden test. Follow-up checks passed: full suite 353 passed, 1 skipped in 49.95s; HTTP mock
+smoke exported two rows with 6.32047s dispatch spacing; real hidden WebView2
+verification confirmed the friendly filename, full saved path and folder button.
+
 ## Staff workflow
 
 Replaced the admin-style workspace with one Vietnamese page at `/`: an API-key
@@ -48,8 +65,10 @@ messages without changing the limiter or pool's accounting.
 Xuất Excel sends format=xlsx and include_drafts=true with no product-ID filter,
 so all products with current content are exported without approval. Desktop sets
 a server-rendered flag and requests save_local=true. The server creates its normal
-DATA_DIR export, then copies it to `user_dir()/exports/<uuid>.xlsx`, returning
-saved_path. The UI keeps the path visible and selectable. The destination is
+DATA_DIR export, then copies it to `user_dir()/exports/noi-dung-san-pham-YYYYMMDD-HHMMSS.xlsx`, returning
+saved_path. The UI keeps the full path visible and selectable, with a Mở thư mục
+button. Names use local time and exclusive creation, adding -2, -3, etc. when
+a filename exists; internal DB/download filenames remain UUIDs. The destination is
 server-chosen; no client filesystem path or JS bridge is accepted. Browser debug
 uses the normal immediate attachment download. A local write failure returns a
 friendly error while retaining the internal export.
@@ -73,7 +92,7 @@ Full suite using the authorized existing environment at
 
 ```text
 D:\tool_gen_tags_des_title\.venv\Scripts\python.exe -m pytest -q
-347 passed, 1 skipped in 47.61s
+353 passed, 1 skipped in 49.95s
 ```
 
 The skip is the opt-in live test with RUN_LIVE_GEMINI=0. Tests cover the required
@@ -90,7 +109,7 @@ Updated real-server smoke (exit 0):
 ```text
 D:\tool_gen_tags_des_title\.venv\Scripts\python.exe scripts\mock_server_smoke.py
 passed: true; xlsx_rows: 2; api_attempts: 2
-system_clock_interval_seconds: 6.32849; worker_running: true
+system_clock_interval_seconds: 6.32047; worker_running: true
 Mock server stopped; log has no traceback or secret.
 ```
 
@@ -100,6 +119,7 @@ Added and ran native desktop verification (exit 0):
 D:\tool_gen_tags_des_title\.venv\Scripts\python.exe scripts\verify_simple_desktop.py
 passed: true; renderer: edgechromium; hidden_native_window: true
 products: 2; jobs: 2; xlsx_rows: 2; visible_path_confirmed: true
+open_folder_button: true
 ```
 
 The native check drives the real UI image input, generation and Excel button,

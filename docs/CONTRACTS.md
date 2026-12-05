@@ -168,8 +168,10 @@ Desktop sets `app.state.desktop=True` before serving; templates render the flag
 as `data-desktop`. Excel requests include all revisions via
 `filters.include_drafts=true`, no selected-ID filter and `format=xlsx`. Desktop
 also sets `save_local=true`: the server writes its normal DATA_DIR/exports copy
-and copies it into `user_dir()/exports/<uuid>.xlsx`, returning `saved_path` for
-a persistent visible confirmation. This path avoids WebView2 blob/anchor download
+and copies it into `user_dir()/exports/noi-dung-san-pham-YYYYMMDD-HHMMSS.xlsx`, returning `saved_path` for
+a persistent visible confirmation and a Mở thư mục button. Local time is used;
+exclusive file creation adds -2, -3, etc. on collisions, including concurrent
+exports, so existing staff files are never overwritten. This path avoids WebView2 blob/anchor download
 support entirely. Browser debug uses the ordinary attachment download endpoint.
 Local copy failure returns 500 export_save_failed; the original stored export
 remains available. No JS bridge or client-provided filesystem path is used.
@@ -689,6 +691,7 @@ CSV/XLSX, array for JSON/preview. No host paths, prompt text or keys.
 | --- | --- | --- |
 | POST /api/exports/preview | ExportFilters | 200 `{"columns":["sku","image_filename","title","description","tags","marketplace","language","status","created_by","updated_at","warnings"],"rows":[ExportRow],"row_count":0,"include_drafts":false}` |
 | POST /api/exports | `{"format":"xlsx","filters":ExportFilters,"save_local":false}` | 201 Export, plus saved_path when save_local=true |
+| POST /api/exports/open-folder | `{}` only; launch token required | `{"ok":true}`; os.startfile of fixed user_dir()/exports on Windows, no-op elsewhere |
 | GET /api/exports | pagination, optional owner_id admin filter | Export list envelope |
 | GET /api/exports/{id}/download | none | file bytes; local access across historical owners, attachment filename |
 
@@ -701,7 +704,9 @@ Filename is generated basename relative to DATA_DIR/exports, never client-suppli
 Empty eligible export => 422 empty_export. Download absent/purged/foreign => 404.
 CSV BOM/quote all and formula protection; XLSX explicit text; JSON tags array.
 `save_local` is optional (default false), uses the app directory rather than cwd
-and accepts no destination input. The staff UI always includes drafts.
+and accepts no destination input. The open-folder endpoint likewise accepts no
+path or other body fields, creates only the fixed exports directory if needed
+and returns export_folder_failed on an OS error. The staff UI always includes drafts.
 
 ## Key management and HTML (T10)
 

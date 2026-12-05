@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -32,6 +33,8 @@ def main():
     settings = Settings.for_tests(DATA_DIR=artifacts / "data", GEMINI_MOCK=True,
                                   GEMINI_API_KEYS="offline-native-key-1234567890", GEMINI_API_KEY="")
     export_service.user_dir = lambda: artifacts
+    opened = []
+    export_service.os = SimpleNamespace(name="nt", startfile=opened.append)
     image = BytesIO()
     Image.new("RGB", (32, 32), (40, 120, 200)).save(image, "PNG")
     encoded = base64.b64encode(image.getvalue()).decode("ascii")
@@ -75,6 +78,10 @@ def main():
                 message = window.evaluate_js("document.getElementById('export-result').textContent")
                 paths = list((artifacts / 'exports').glob('*.xlsx'))
                 assert len(paths) == 1 and str(paths[0].resolve()) in message
+                assert paths[0].name.startswith('noi-dung-san-pham-')
+                window.evaluate_js("document.getElementById('open-export-folder').click()")
+                until(lambda: bool(opened), "Open folder button did not invoke the OS handler")
+                assert opened == [str((artifacts / 'exports').resolve())]
                 book = load_workbook(paths[0])
                 rows = list(book.active.values)
                 assert len(rows) == 3
@@ -83,7 +90,7 @@ def main():
                     assert record['title'] and record['description'] and record['tags']
                 book.close()
                 evidence.update(passed=True, renderer='edgechromium', hidden_native_window=True, products=2, jobs=2, xlsx_rows=2,
-                                saved_path=str(paths[0].resolve()), visible_path_confirmed=True)
+                                saved_path=str(paths[0].resolve()), visible_path_confirmed=True, open_folder_button=True)
         except BaseException as exc:
             failures.append(f"{type(exc).__name__}: {exc}")
         finally:

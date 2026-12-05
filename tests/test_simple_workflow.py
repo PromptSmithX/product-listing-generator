@@ -1,6 +1,7 @@
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
+import re
 
 from openpyxl import load_workbook
 
@@ -31,7 +32,8 @@ def test_mock_staff_workflow_and_desktop_excel(admin_client, app, settings, fake
     data = result.json()
     assert data['row_count'] == 2
     path = Path(data['saved_path'])
-    assert path == tmp_path / 'exports' / data['filename']
+    assert path.parent == tmp_path / 'exports'
+    assert re.fullmatch(r'noi-dung-san-pham-\d{8}-\d{6}\.xlsx', path.name)
     downloaded = admin_client.get(data['download_url'])
     assert downloaded.status_code == 200 and path.read_bytes() == downloaded.content
     book = load_workbook(BytesIO(downloaded.content))
