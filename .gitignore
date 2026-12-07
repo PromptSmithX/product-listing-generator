@@ -15,3 +15,17 @@ dist/
 build/
 .venv-build/
 packaging/vendor/
+
+# Sensitive / local data (never commit)
+api_key.txt
+*api_key*.txt
+*apikey*.txt
+keys.txt
+*.key
+*.pem
+*.db
+*.sqlite
+*.xlsx
+*.csv
+final_fixed.csv
+image_test/
